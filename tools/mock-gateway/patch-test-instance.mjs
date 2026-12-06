@@ -1,6 +1,6 @@
 // Test-instance only: copy the plugin into a SillyTavern install and point its
 // origin constants at the local mock gateway. The repository copies are never
-// modified; normal deployments keep the compile-time gw/api hosts.
+// modified; normal deployments keep the compile-time gateway/api hosts.
 //
 // Usage:
 //   node tools/mock-gateway/patch-test-instance.mjs \

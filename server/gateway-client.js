@@ -5,7 +5,7 @@
 // 本文件是全仓唯一允许出现 v1.35 connect / plugin 端点路径与响应字段名的文件：
 // 所有响应字段解析集中于此，未知形态 fail-closed；契约漂移只改这一个文件。
 //
-// PORTAL_ORIGIN 在此独立定义而不从 core.js 导入（连接/查询/余额同属 gw 域），
+// PORTAL_ORIGIN 在此独立定义而不从 core.js 导入（连接/查询/余额同属 gateway 域），
 // 避免循环依赖（core.js 依赖本文件）。编译期常量，不接受请求方覆盖。
 //
 // 错误边界：错误对象只带固定 code + 固定中文文案；URL、上游响应正文、
@@ -559,14 +559,18 @@ function createGatewayClient(deps) {
     async function fetchBalance(loginCredential) {
         return queryGet(BALANCE_PATH, loginCredential, BALANCE_CODE, MESSAGE_BALANCE_FAILED, (payload, invalid) => {
             if (!isPlainObject(payload) || typeof payload.needs_refresh !== 'boolean') throw invalid();
+            if (payload.wallet_source !== 'pass') throw invalid();
+            if (typeof payload.wallet_stale !== 'boolean') throw invalid();
             return {
                 permanent_balance: requireAmount(payload.permanent_balance, invalid),
                 debt: requireAmount(payload.debt, invalid),
-                daily_quota: requireAmount(payload.daily_quota, invalid),
-                daily_quota_used: requireAmount(payload.daily_quota_used, invalid),
-                daily_quota_remaining: requireAmount(payload.daily_quota_remaining, invalid),
+                weekly_quota: requireAmount(payload.weekly_quota, invalid),
+                weekly_quota_used: requireAmount(payload.weekly_quota_used, invalid),
+                weekly_quota_remaining: requireAmount(payload.weekly_quota_remaining, invalid),
                 quota_date: requireQuotaDate(payload.quota_date, invalid),
                 needs_refresh: payload.needs_refresh,
+                wallet_source: payload.wallet_source,
+                wallet_stale: payload.wallet_stale,
                 observed_at: requireObservedAt(payload.observed_at, invalid),
                 penalty_input_threshold: requireStringField(payload.penalty_input_threshold, invalid),
                 penalty_multiplier: requireStringField(payload.penalty_multiplier, invalid),

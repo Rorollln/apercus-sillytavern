@@ -9,7 +9,7 @@
  * - Gateway catalog fields: docs/api/api.md data-5 (`items[].name`,
  *   `protocol_faces`, `modality`, `capabilities`, optional `classification_name`).
  * - Gateway balance fields: docs/api/api.md query-2 (`permanent_balance`,
- *   `debt`, `daily_quota`, `daily_quota_used`, `daily_quota_remaining`,
+ *   `debt`, `weekly_quota`, `weekly_quota_used`, `weekly_quota_remaining`,
  *   `quota_date`, `needs_refresh`, `observed_at`).
  * - ST plugin routes: /api/plugins/apercus-gateway status (v3 state machine),
  *   models, balance, connect, connect/status and logout. Connect responses
@@ -308,11 +308,11 @@ export function parsePenaltyIntegerString(value) {
 
 /**
  * Validate the gateway balance payload without deriving, merging, or rounding
- * any value. The two BILL-08 columns (`penalty_input_threshold` /
- * `penalty_multiplier`) are required by the v1.35 query surface; the UI still
- * degrades malformed/missing values to null ("未知") instead of rejecting the
- * whole snapshot, so a display bug never hides the separately-validated
- * balance rows.
+ * any value. The gateway contract uses `weekly_quota*` (v1.63+), requires
+ * `wallet_source` / `wallet_stale`, and requires the two BILL-08 columns
+ * (`penalty_input_threshold` / `penalty_multiplier`). The UI still degrades
+ * malformed H/K to null ("未知") instead of rejecting the whole snapshot, so a
+ * display bug never hides the separately-validated balance rows.
  * @param {unknown} payload
  */
 export function parseBalance(payload) {
@@ -320,9 +320,9 @@ export function parseBalance(payload) {
     const decimalFields = [
         'permanent_balance',
         'debt',
-        'daily_quota',
-        'daily_quota_used',
-        'daily_quota_remaining',
+        'weekly_quota',
+        'weekly_quota_used',
+        'weekly_quota_remaining',
     ];
     for (const field of decimalFields) {
         if (!isBalanceDecimal(payload[field])) {
@@ -333,6 +333,8 @@ export function parseBalance(payload) {
         return { ok: false, reason: 'balance_quota_date_invalid' };
     }
     if (typeof payload.needs_refresh !== 'boolean') return { ok: false, reason: 'balance_needs_refresh_invalid' };
+    if (payload.wallet_source !== 'pass') return { ok: false, reason: 'balance_wallet_source_invalid' };
+    if (typeof payload.wallet_stale !== 'boolean') return { ok: false, reason: 'balance_wallet_stale_invalid' };
     if (typeof payload.observed_at !== 'string' || !UTC_DATE_TIME.test(payload.observed_at) || Number.isNaN(Date.parse(payload.observed_at))) {
         return { ok: false, reason: 'balance_observed_at_invalid' };
     }
@@ -342,11 +344,13 @@ export function parseBalance(payload) {
         value: Object.freeze({
             permanent_balance: payload.permanent_balance,
             debt: payload.debt,
-            daily_quota: payload.daily_quota,
-            daily_quota_used: payload.daily_quota_used,
-            daily_quota_remaining: payload.daily_quota_remaining,
+            weekly_quota: payload.weekly_quota,
+            weekly_quota_used: payload.weekly_quota_used,
+            weekly_quota_remaining: payload.weekly_quota_remaining,
             quota_date: payload.quota_date,
             needs_refresh: payload.needs_refresh,
+            wallet_source: payload.wallet_source,
+            wallet_stale: payload.wallet_stale,
             observed_at: payload.observed_at,
             penalty_input_threshold: parsePenaltyIntegerString(payload.penalty_input_threshold),
             penalty_multiplier: parsePenaltyIntegerString(payload.penalty_multiplier),
@@ -355,26 +359,32 @@ export function parseBalance(payload) {
 }
 
 /**
- * Build the display rows for a parsed balance. Daily remaining, permanent
- * balance, and debt remain separate strings; a stale ledger is never presented
- * as today's usable quota. `penalty` carries parsed H/K (string|null): null
- * renders as "未知"; K is display-only (no client-side surcharge math).
+ * Build the display rows for a parsed balance. Weekly remaining, permanent
+ * balance, and debt remain separate strings. A stale ledger
+ * (`wallet_stale=true`) is shown as "未知", never as usable quota; a
+ * `needs_refresh` snapshot is flagged but keeps the raw values. `penalty`
+ * carries parsed H/K (string|null): null renders as "未知"; K is display-only
+ * (no client-side surcharge math).
  * @param {ReturnType<typeof parseBalance>['value']} balance
  */
 export function balanceRows(balance) {
+    const stale = balance.wallet_stale === true;
+    const display = (value) => (stale ? '未知' : value);
     return {
         rows: [
-            { key: 'daily_quota_remaining', label: '每日剩余', value: balance.daily_quota_remaining },
-            { key: 'permanent_balance', label: '长期余额', value: balance.permanent_balance },
-            { key: 'debt', label: '欠额', value: balance.debt },
+            { key: 'weekly_quota_remaining', label: '本周剩余', value: display(balance.weekly_quota_remaining) },
+            { key: 'permanent_balance', label: '长期余额', value: display(balance.permanent_balance) },
+            { key: 'debt', label: '欠额', value: display(balance.debt) },
         ],
         penalty: {
             threshold: typeof balance.penalty_input_threshold === 'string' ? balance.penalty_input_threshold : null,
             multiplier: typeof balance.penalty_multiplier === 'string' ? balance.penalty_multiplier : null,
         },
-        warning: balance.needs_refresh
-            ? '账本待刷新：当前账日不是今日，以下数值不是今日可调用余额。'
-            : null,
+        warning: stale
+            ? '钱包字段已停止维护，余额不可用于判断。'
+            : balance.needs_refresh
+                ? '账本待刷新：当前账周不是本周，以下数值不是本周可调用余额。'
+                : null,
         quotaDate: balance.quota_date,
         observedAt: balance.observed_at,
     };

@@ -21,11 +21,13 @@ const PLUGIN_STATUS = {
 const BALANCE = {
     permanent_balance: '12.345678',
     debt: '0.000000',
-    daily_quota: '3.000000',
-    daily_quota_used: '0.500000',
-    daily_quota_remaining: '2.500000',
+    weekly_quota: '3.000000',
+    weekly_quota_used: '0.500000',
+    weekly_quota_remaining: '2.500000',
     quota_date: '2026-11-12',
     needs_refresh: false,
+    wallet_source: 'pass',
+    wallet_stale: false,
     observed_at: '2026-11-12T03:04:05Z',
 };
 
@@ -220,7 +222,7 @@ test('balance: needs_refresh is highlighted and never merged into a single usabl
     assert.equal(parsed.ok, true);
     const view = L.balanceRows(parsed.value);
     assert.equal(view.warning !== null, true);
-    assert.deepEqual(view.rows.map(row => row.key), ['daily_quota_remaining', 'permanent_balance', 'debt']);
+    assert.deepEqual(view.rows.map(row => row.key), ['weekly_quota_remaining', 'permanent_balance', 'debt']);
     assert.equal(view.rows[0].value, '2.500000');
     assert.equal(view.rows[1].value, '12.345678');
     assert.equal(view.rows[2].value, '0.000000');
@@ -228,7 +230,7 @@ test('balance: needs_refresh is highlighted and never merged into a single usabl
 
     const fresh = L.balanceRows(L.parseBalance(BALANCE).value);
     assert.equal(fresh.warning, null);
-    assert.equal(fresh.rows[0].value, BALANCE.daily_quota_remaining);
+    assert.equal(fresh.rows[0].value, BALANCE.weekly_quota_remaining);
 });
 
 test('balance: invalid or non-fixed decimals are rejected instead of coerced', () => {
@@ -239,10 +241,20 @@ test('balance: invalid or non-fixed decimals are rejected instead of coerced', (
     assert.equal(L.isBalanceDecimal('1.000000'), true);
 
     assert.equal(L.parseBalance({ ...BALANCE, debt: '1' }).ok, false);
-    assert.equal(L.parseBalance({ ...BALANCE, daily_quota_remaining: undefined }).ok, false);
+    assert.equal(L.parseBalance({ ...BALANCE, weekly_quota_remaining: undefined }).ok, false);
     assert.equal(L.parseBalance({ ...BALANCE, needs_refresh: 'false' }).ok, false);
+    assert.equal(L.parseBalance({ ...BALANCE, wallet_source: 'legacy' }).ok, false);
+    assert.equal(L.parseBalance({ ...BALANCE, wallet_stale: 'false' }).ok, false);
     assert.equal(L.parseBalance({ ...BALANCE, observed_at: '2026-11-12 03:04:05' }).ok, false);
     assert.equal(L.parseBalance({ ...BALANCE, quota_date: '2026-13-40' }).ok, false);
+});
+
+test('balance: wallet_stale suppresses numeric rows and warns', () => {
+    const parsed = L.parseBalance({ ...BALANCE, wallet_stale: true });
+    assert.equal(parsed.ok, true);
+    const view = L.balanceRows(parsed.value);
+    assert.deepEqual(view.rows.map(row => row.value), ['未知', '未知', '未知']);
+    assert.match(view.warning, /停止维护/);
 });
 
 test('row view: current server state (all protocols false) disables every row', () => {
