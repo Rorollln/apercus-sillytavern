@@ -11,7 +11,7 @@
 
 ## 0. 部署门控（必须先满足）
 
-- 部署前逐项确认 **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**。当前真实 `gateway.apercus.ai` 的 `/api/connect/requests` 已返回 200、`/api/plugin/me` 返回 401（缺少 Bearer 凭据），控制面已挂载；但真实通行证登录与门户批准尚未验收，未满足前不得生产部署。
+- 部署前逐项确认 **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**。当前真实 `gateway.apercus.ai` 的 `POST /api/connect/requests` 已返回 200、`GET /api/plugin/me` 返回 401（缺少 Bearer 凭据），控制面已挂载；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查，Key/模型查询面实测可用，余额因 `wallet_stale=true` 显示“未知”。生产部署仍需确认 C1 冻结与第 2 节安全前置。
 - 部署后先用真实网页授权走通「连接 → 门户批准 → 插件领取」；`GET /status` 的 200 不代表已登录，`connected` 恒 false，`state=authorized` 也不等于酒馆已连接。
 
 ## 1. 安装
@@ -61,7 +61,7 @@
 ## 7. 验收
 
 ```bash
-node --test       # 335 tests, isolated stubs/mock
+node --test       # 336 tests, isolated stubs/mock
 npm run check
 ```
 
