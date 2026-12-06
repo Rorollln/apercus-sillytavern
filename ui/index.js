@@ -455,7 +455,7 @@ function buildInfoDialog() {
     const body = h('div', 'ag-dialog-body');
     for (const line of [
         '状态、Key 列表、模型目录和额度来自同源插件 /api/plugins/apercus-gateway（网关 v1.35 查询面），只读展示。',
-        '连接 Apercus：插件服务端发起网关连接请求，浏览器打开固定网关域（gw.apercus.ai）的官方授权页；用户在网页上允许后插件自动完成连接。登录有效期最长 30 天，到期需重新网页授权；断开插件请到门户“退出所有酒馆插件”。',
+        '连接 Apercus：插件服务端发起网关连接请求，浏览器打开固定网关域（gateway.apercus.ai）的官方授权页；用户在网页上允许后插件自动完成连接。登录有效期最长 30 天，到期需重新网页授权；断开插件请到门户“退出所有酒馆插件”。',
         '“已授权”不等于“已连接”：酒馆连接状态以酒馆自身结果为准；连接成功后插件不会另设判定。',
         'Key 列表只显示名称、脱敏标识和状态，不含明文 key；插件不提供手填 key 输入框，也不使用共享 key。',
         '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',

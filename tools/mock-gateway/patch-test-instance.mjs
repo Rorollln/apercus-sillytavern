@@ -87,13 +87,13 @@ function patchServer(sourceDir, targetDir, baseInfo) {
         if (name === 'gateway-client.js') {
             content = replaceOnce(
                 content,
-                "const PORTAL_ORIGIN = 'https://gw.apercus.ai';",
+                "const PORTAL_ORIGIN = 'https://gateway.apercus.ai';",
                 `const PORTAL_ORIGIN = '${baseInfo.base}';`,
                 'gateway-client PORTAL_ORIGIN',
             );
             content = replaceOnce(
                 content,
-                "const GATEWAY_HOST = 'gw.apercus.ai';",
+                "const GATEWAY_HOST = 'gateway.apercus.ai';",
                 `const GATEWAY_HOST = '${baseInfo.host}';`,
                 'gateway-client GATEWAY_HOST',
             );
@@ -129,7 +129,7 @@ function patchUi(sourceDir, targetDir, baseInfo) {
         if (name === 'logic.mjs') {
             content = replaceOnce(
                 content,
-                "export const GATEWAY_HOST = 'gw.apercus.ai';",
+                "export const GATEWAY_HOST = 'gateway.apercus.ai';",
                 `export const GATEWAY_HOST = '${baseInfo.host}';`,
                 'ui GATEWAY_HOST',
             );

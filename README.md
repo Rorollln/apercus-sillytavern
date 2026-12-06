@@ -2,7 +2,7 @@
 
 本仓库是 Apercus Gateway 面向 SillyTavern 的独立插件项目，当前是**可安装的基础骨架**，不是已登录、可用的网关客户端。
 
-网关连接契约设计稿（v1.35：免输码官方网页授权＋插件登录凭据）**文档已合入网关 main（2026-11-19）**，但 **C1 尚未冻结**（留决③④⑤⑥⑦ 未闭）、**C2 后端与 C3 授权页未交付**；插件侧 P0–P3 已按 v3 设计在本地实现（stub 验收，未接真网关），P4 联调发布等待上述条件。当前真实网关连接、模型/余额取数仍 **blocked（未接通）**；界面如实显示未连接状态，不会伪装成功，也不会在浏览器侧保存任何原始 key。
+网关连接契约设计稿（v1.35：免输码官方网页授权＋插件登录凭据）**文档已合入网关 main（2026-11-19）**。C1 冻结状态以网关仓库为准；**C2 控制面与 C3 授权页已可访问**（2026-12-06 探测：`/api/connect/requests` 返回 200、`/api/plugin/me` 返回 401）。插件侧 P0–P3 已按 v3 设计实现；真实网页授权仍需通行证登录与门户批准，未完成前仍按未接通处理。界面如实显示未连接状态，不会伪装成功，也不会在浏览器侧保存任何原始 key。
 
 ## 当前状态
 
@@ -10,7 +10,7 @@
 |---|---|---|
 | 插件安装 | 可安装 | UI 扩展与服务端插件均可手动复制安装，见下文 |
 | 状态接口 | 可用 | `GET /api/plugins/apercus-gateway/status`：`not_connected / pending / authorized / invalid` 四态；`connected: false` 恒固定；`st_connection` 服务端恒 `unknown`，UI 另以 ST `onlineStatus` 派生酒馆侧显示 |
-| 网关连接（v3） | 未接通 | 免输码网页授权流程已实现（stub 验收）；C1 未冻结、网关 C2/C3 未交付，授权端点未挂载 → `/connect` 502 fail-closed |
+| 网关连接（v3） | 待授权验收 | 免输码网页授权流程已实现；`gateway.apercus.ai` 控制面已挂载（`/connect/requests` 200、`/api/plugin/me` 401），授权页可打开；真实通行证登录与门户批准尚未完成 |
 | Key 列表 / 退出登录 | 未接通 | `GET /keys` 无登录 409；`POST /logout` 幂等（无绑定也清理本地并返回 200，不报告远端撤销） |
 | 模型选择 | 未接通 | `GET /models`（查询面投影）；确认弹窗后写 `custom_url`/`custom_model`（切源需确认） |
 | 余额 / 阈值 | 未接通 | `GET /balance`（查询面，H/K 两字段；非法值显示"未知"） |
@@ -82,7 +82,7 @@ enableServerPlugins: true
 服务端插件只访问两类编译期常量目标（两个 host），不接受请求方传入的 URL、Origin 或目标覆盖：
 
 - 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（防截断规划转发，Bearer 当前 key）
-- 网关 host `https://gw.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
+- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
 
 目录、余额与规划请求只使用当前 SillyTavern 用户的服务器端连接，不回落到默认用户；未连接时返回 `409 not_connected`。浏览器不保存原始 key、不读取共享 key、不显示 `Authorization`；服务端只把连接契约取得的 key 与登录凭据写入两个专用 secret 命名空间（见下）。
 
@@ -94,7 +94,7 @@ enableServerPlugins: true
 - **B2 依赖 WebCrypto 安全上下文**（`https` 或 `localhost`）：局域网明文 `http://192.168.x.x` 直连时 `crypto.subtle` 不可用，B2 功能整体禁用（面板不渲染），属部署前置而非缺陷。
 - `custom_include_body` 为空串时视为"无用户字段"并写入插件两键（首次注入的必要条件，与规格草案字面"空串不写入"的偏离已登记）；非法 JSON 不写入；用户同名键优先。
 
-### 网关连接（v3，未接通）
+### 网关连接（v3，待授权验收）
 
 Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用**免输码官方网页授权**：
 
@@ -104,7 +104,7 @@ Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用
 - 登录凭据 TTL＝滑动 7 天＋**绝对上限 30 天**（到期需重新网页授权）；网关 key 重置不断开连接——插件在 `/plan` 遇数据面 401 或周期性探活时凭登录凭据刷新 key，并同步更新插件写入的 Custom 源 key（用户自有的 Custom 凭据不动）；
 - 断开：插件「退出登录」（仅撤销本次登录）或门户「退出所有酒馆插件」（撤销该账号全部插件登录凭据）；不改门户会话与 key；插件退出/登录失效时只清除**自己写入**的两个命名空间条目。
 
-**授权端点尚未挂载（C1 未冻结、C2/C3 未交付）：真实 `/connect` 会 502 fail-closed；本仓实现为 stub 验收（合成 fixture 测试），不代表已接通。契约文档已随 v1.35 合入网关 main。**
+**控制面已上线（2026-12-06 探测：`/api/connect/requests` 返回 200、`/api/plugin/me` 返回 401），真实 `/connect` 不再 502；但通行证登录与门户批准尚未完成，不代表已接通。测试仍为 stub/fixture，不代表验收。**
 
 **仿冒识别与自改免责**：官方插件**绝不**在自身 UI 内收集账号登录凭据（要求你在插件里输入登录码/密码的均为仿冒）；**如果你没有刚在酒馆里点「连接 Apercus」，不要批准任何弹出来的授权页**——授权页会交付完整账号 key 权限，请从自己发起的入口进入并逐项核对；安装渠道仅限本仓库发布；用户自行修改的版本不在支持与责任范围。
 

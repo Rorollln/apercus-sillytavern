@@ -55,7 +55,7 @@ function makeGateway(overrides) {
     return {
         calls,
         client: {
-            async startConnect() { return { requestRef: 'r', pollingSecret: 's', authorizeUrl: 'https://gw.apercus.ai/a', expiresAt: 'x' }; },
+            async startConnect() { return { requestRef: 'r', pollingSecret: 's', authorizeUrl: 'https://gateway.apercus.ai/a', expiresAt: 'x' }; },
             async pollConnect() { return { status: 'pending' }; },
             async logout() { return { status: 'logged_out' }; },
             async fetchMe(credential) {

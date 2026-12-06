@@ -40,8 +40,8 @@ test('patch-test-instance: localhost is canonicalized and restore returns real h
         const restored = run(['--restore', '--server', serverDir, '--ui', uiDir]);
         assert.equal(restored.status, 0, restored.stderr);
         const restoredClient = fs.readFileSync(path.join(serverDir, 'gateway-client.js'), 'utf8');
-        assert.match(restoredClient, /const PORTAL_ORIGIN = 'https:\/\/gw\.apercus\.ai';/);
-        assert.match(restoredClient, /const GATEWAY_HOST = 'gw\.apercus\.ai';/);
+        assert.match(restoredClient, /const PORTAL_ORIGIN = 'https:\/\/gateway\.apercus\.ai';/);
+        assert.match(restoredClient, /const GATEWAY_HOST = 'gateway\.apercus\.ai';/);
         const restoredCore = fs.readFileSync(path.join(serverDir, 'core.js'), 'utf8');
         assert.match(restoredCore, /const DATA_ORIGIN = 'https:\/\/api\.apercus\.ai';/);
     } finally {

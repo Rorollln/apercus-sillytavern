@@ -8,10 +8,10 @@ const assert = require('node:assert/strict');
 
 const { createGatewayClient } = require('../server/gateway-client.js');
 
-const ME_URL = 'https://gw.apercus.ai/api/plugin/me';
-const KEYS_URL = 'https://gw.apercus.ai/api/plugin/me/keys';
-const MODELS_URL = 'https://gw.apercus.ai/api/plugin/me/models';
-const BALANCE_URL = 'https://gw.apercus.ai/api/plugin/me/balance';
+const ME_URL = 'https://gateway.apercus.ai/api/plugin/me';
+const KEYS_URL = 'https://gateway.apercus.ai/api/plugin/me/keys';
+const MODELS_URL = 'https://gateway.apercus.ai/api/plugin/me/models';
+const BALANCE_URL = 'https://gateway.apercus.ai/api/plugin/me/balance';
 
 const VALID_BALANCE = {
     permanent_balance: '1.000000',

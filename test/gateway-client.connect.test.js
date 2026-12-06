@@ -8,15 +8,15 @@ const assert = require('node:assert/strict');
 
 const { createGatewayClient } = require('../server/gateway-client.js');
 
-const START_URL = 'https://gw.apercus.ai/api/connect/requests';
-const POLL_URL = 'https://gw.apercus.ai/api/connect/requests/poll';
-const LOGOUT_URL = 'https://gw.apercus.ai/api/plugin/logout';
-const ME_KEY_URL = 'https://gw.apercus.ai/api/plugin/me/key';
+const START_URL = 'https://gateway.apercus.ai/api/connect/requests';
+const POLL_URL = 'https://gateway.apercus.ai/api/connect/requests/poll';
+const LOGOUT_URL = 'https://gateway.apercus.ai/api/plugin/logout';
+const ME_KEY_URL = 'https://gateway.apercus.ai/api/plugin/me/key';
 
 const START_PAYLOAD = {
     request_ref: 'ref_abc',
     polling_secret: 'secret_abc',
-    authorize_url: 'https://gw.apercus.ai/portal/connect?request_ref=ref_abc',
+    authorize_url: 'https://gateway.apercus.ai/portal/connect?request_ref=ref_abc',
     expires_at: '2026-11-23T00:15:00Z',
 };
 
@@ -101,11 +101,11 @@ test('startConnect rejects incomplete shapes and non-whitelist authorize URLs', 
         { ...START_PAYLOAD, polling_secret: 42 },
         { ...START_PAYLOAD, expires_at: '' },
         { ...START_PAYLOAD, expires_at: 42 },
-        { ...START_PAYLOAD, authorize_url: 'http://gw.apercus.ai/authorize' },
+        { ...START_PAYLOAD, authorize_url: 'http://gateway.apercus.ai/authorize' },
         { ...START_PAYLOAD, authorize_url: 'https://evil.example/authorize' },
         { ...START_PAYLOAD, authorize_url: 'https://api.apercus.ai/authorize' },
-        { ...START_PAYLOAD, authorize_url: 'https://user:pass@gw.apercus.ai/authorize' },
-        { ...START_PAYLOAD, authorize_url: 'https://gw.apercus.ai:8443/authorize' },
+        { ...START_PAYLOAD, authorize_url: 'https://user:pass@gateway.apercus.ai/authorize' },
+        { ...START_PAYLOAD, authorize_url: 'https://gateway.apercus.ai:8443/authorize' },
         { ...START_PAYLOAD, authorize_url: 42 },
     ];
     for (const payload of badPayloads) {
