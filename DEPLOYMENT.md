@@ -11,7 +11,7 @@
 
 ## 0. 部署门控（必须先满足）
 
-- **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**，且真实 `gw.apercus.ai` 的 `/api/connect/*`、`/api/plugin/*` 已挂载。当前真实网关对这些路径返回 404；未满足前不得生产部署。
+- 部署前逐项确认 **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**。当前真实 `gateway.apercus.ai` 的 `/api/connect/requests` 已返回 200、`/api/plugin/me` 返回 401（缺少 Bearer 凭据），控制面已挂载；但真实通行证登录与门户批准尚未验收，未满足前不得生产部署。
 - 部署后先用真实网页授权走通「连接 → 门户批准 → 插件领取」；`GET /status` 的 200 不代表已登录，`connected` 恒 false，`state=authorized` 也不等于酒馆已连接。
 
 ## 1. 安装
@@ -30,7 +30,7 @@
 
 ## 3. 固定目标与凭据
 
-- 服务端只访问两个编译期常量 host：`https://api.apercus.ai`（`/v1/chat/completions`）与 `https://gw.apercus.ai`（`/api/connect/*`、`/api/plugin/*`）；请求方不能覆盖。
+- 服务端只访问两个编译期常量 host：`https://api.apercus.ai`（`/v1/chat/completions`）与 `https://gateway.apercus.ai`（`/api/connect/*`、`/api/plugin/*`）；请求方不能覆盖。
 - 插件只经网关连接契约取回 key；**不提供手填 key、共享 key 或替代凭据**。
 - 服务端只写两个 ST secret 命名空间：`apercus_gateway` 与（用户确认接入 Custom 源时）`api_key_custom`；两者 fail-closed，不写其他 secret，不持久化原始请求头/请求体/上游错误正文。
 - key 重置后的自动刷新只同步**插件自有**的 Custom 活动值（`custom_keys` ∪ 当前 key），不是新的手填/替代凭据入口；用户自有值不动。

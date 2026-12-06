@@ -6,21 +6,21 @@
 // 测试可直接以假实现驱动，不接触真实 ST 或网关。
 //
 // 固定目标（已按网关仓库 docs 核实）：
-//   - docs/deploy-runbook.md:341-352：门户 Origin = https://gw.apercus.ai，
+//   - docs/deploy-runbook.md:341-352：门户 Origin = https://gateway.apercus.ai，
 //     数据面 Origin = https://api.apercus.ai（数据面白名单 data_plane_hosts）。
 //   - 查询面（v1.35）：/api/plugin/me、/me/keys、/me/key、/me/models、/me/balance
-//     全部在门户目标 https://gw.apercus.ai，Bearer 插件登录凭据，不用于 /v1 数据面。
+//     全部在门户目标 https://gateway.apercus.ai，Bearer 插件登录凭据，不用于 /v1 数据面。
 //   - GET /catalog/models 与 GET /api/user/balance 旧直连已删除（B3 改走查询面）。
 //   - POST /plan（B2 防截断分节）转发到数据面 /v1/chat/completions（v1.32 冻结面）。
 //   - docs/api/api.md connect §0（v1.35 草稿）：/api/connect/* 与 /api/plugin/* 在
-//     门户目标 https://gw.apercus.ai。
+//     门户目标 https://gateway.apercus.ai。
 // 因此规划走数据面常量、连接/查询面走门户常量；全部为编译期常量，
 // 不接受请求方传入的 URL/Origin，也不读取请求头里的任何目标覆盖。
 
 const { createGatewayClient } = require('./gateway-client');
 const { BINDING_NAMESPACE, normalizeCustomKeys, isValidBindingKey } = require('./binding-store');
 
-const PORTAL_ORIGIN = 'https://gw.apercus.ai';
+const PORTAL_ORIGIN = 'https://gateway.apercus.ai';
 const DATA_ORIGIN = 'https://api.apercus.ai';
 // v3 连接记录命名空间（信封 {"version":1,"login_credential","key","username"}）。
 const BINDING_SECRET_KEY = BINDING_NAMESPACE;

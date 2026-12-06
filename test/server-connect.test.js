@@ -16,7 +16,7 @@ const CONNECT_REF = 'request_ref_should_never_leave';
 const LOGIN_CREDENTIAL = 'login_credential_should_never_leave';
 const BINDING_KEY = 'agw_key_secret_value';
 const NEW_KEY = 'agw_key_after_reset';
-const AUTHORIZE_URL = 'https://gw.apercus.ai/portal/connect?request_ref=ref-1';
+const AUTHORIZE_URL = 'https://gateway.apercus.ai/portal/connect?request_ref=ref-1';
 
 const MESSAGES = {
     forbidden: '未登录或会话无效。',

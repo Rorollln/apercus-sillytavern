@@ -143,7 +143,7 @@ export function faceForModel(rawItem) {
 export const STATUS_STATES = Object.freeze(['not_connected', 'pending', 'authorized', 'invalid']);
 export const ST_CONNECTION_STATES = Object.freeze(['connected', 'unknown']);
 export const CONNECT_STATUS_STATES = Object.freeze(['connecting', 'pending', 'authorized', 'invalid']);
-export const GATEWAY_HOST = 'gw.apercus.ai';
+export const GATEWAY_HOST = 'gateway.apercus.ai';
 
 function isNonEmptyBoundedString(value, maxLength) {
     return typeof value === 'string' && value.length > 0 && value.length <= maxLength

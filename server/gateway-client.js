@@ -19,7 +19,7 @@ const {
     isValidUsername,
 } = require('./binding-store');
 
-const PORTAL_ORIGIN = 'https://gw.apercus.ai';
+const PORTAL_ORIGIN = 'https://gateway.apercus.ai';
 const START_CONNECT_PATH = '/api/connect/requests';
 const POLL_CONNECT_PATH = '/api/connect/requests/poll';
 const LOGOUT_PATH = '/api/plugin/logout';
@@ -29,7 +29,7 @@ const ME_KEY_PATH = '/api/plugin/me/key';
 const MODELS_PATH = '/api/plugin/me/models';
 const BALANCE_PATH = '/api/plugin/me/balance';
 
-const GATEWAY_HOST = 'gw.apercus.ai';
+const GATEWAY_HOST = 'gateway.apercus.ai';
 const DEFAULT_TIMEOUT_MS = 8000;
 // 门户响应体上限：与 core.js 的 readBoundedBody（512KB）同口径——异常门户不得
 // 把超大响应灌进内存。

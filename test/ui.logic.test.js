@@ -199,15 +199,15 @@ test('connect status parser accepts exactly four states and a valid username', (
 });
 
 test('gateway authorize URLs require https, the fixed host, no credentials, and the default port', () => {
-    assert.equal(L.isGatewayAuthorizeUrl('https://gw.apercus.ai/portal/connect?request_ref=x'), true);
-    assert.equal(L.isGatewayAuthorizeUrl('https://gw.apercus.ai:443/authorize'), true);
+    assert.equal(L.isGatewayAuthorizeUrl('https://gateway.apercus.ai/portal/connect?request_ref=x'), true);
+    assert.equal(L.isGatewayAuthorizeUrl('https://gateway.apercus.ai:443/authorize'), true);
     for (const url of [
-        'http://gw.apercus.ai/authorize',
+        'http://gateway.apercus.ai/authorize',
         'https://api.apercus.ai/authorize',
-        'https://gw.apercus.ai.evil.example/authorize',
-        'https://evil.example/gw.apercus.ai',
-        'https://user:pass@gw.apercus.ai/authorize',
-        'https://gw.apercus.ai:8443/authorize',
+        'https://gateway.apercus.ai.evil.example/authorize',
+        'https://evil.example/gateway.apercus.ai',
+        'https://user:pass@gateway.apercus.ai/authorize',
+        'https://gateway.apercus.ai:8443/authorize',
         'not a url',
         '',
     ]) {

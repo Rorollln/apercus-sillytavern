@@ -217,7 +217,7 @@ function defaultQueryFixtures() {
         applyStatus: 200,
         logout: { status: 'logged_out', remote_revoked: true, local_cleared: true },
         logoutStatus: 200,
-        connect: { status: 'pending', authorize_url: 'https://gw.apercus.ai/portal/connect' },
+        connect: { status: 'pending', authorize_url: 'https://gateway.apercus.ai/portal/connect' },
         connectStatusValue: { status: 'pending' },
     };
 }
@@ -237,7 +237,7 @@ async function fetchImpl(url, options) {
         orderLog.push('/connect');
         fetchEvents.push('/connect');
         return jsonResponse(queryFixtures.connectStatus === undefined ? 200 : queryFixtures.connectStatus,
-            queryFixtures.connect || { status: 'pending', authorize_url: 'https://gw.apercus.ai/portal/connect' });
+            queryFixtures.connect || { status: 'pending', authorize_url: 'https://gateway.apercus.ai/portal/connect' });
     }
     if (target === `${ROUTE}/connect/status`) {
         connectStatusCalls += 1;
@@ -2043,7 +2043,7 @@ test('G11: about:blank window opens synchronously before the connect request and
         mod.stopConnectPolling();
     }
 
-    assert.equal(authWindow.location.href, 'https://gw.apercus.ai/portal/connect');
+    assert.equal(authWindow.location.href, 'https://gateway.apercus.ai/portal/connect');
     const openIndex = orderLog.indexOf('/open-blank');
     const requestIndex = orderLog.indexOf('/connect');
     assert.ok(openIndex >= 0, 'open called');
@@ -2063,7 +2063,7 @@ test('G11: a blocked window falls back to a whitelisted clickable link', async (
         mod.stopConnectPolling();
     }
     assert.equal(mod.els.connectLink.hidden, false);
-    assert.equal(mod.els.connectLink.href, 'https://gw.apercus.ai/portal/connect');
+    assert.equal(mod.els.connectLink.href, 'https://gateway.apercus.ai/portal/connect');
     assert.ok(mod.els.loginNote.textContent.includes('拦截'));
 });
 
