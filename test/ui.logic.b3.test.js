@@ -54,6 +54,14 @@ test('parseBalance keeps base fields strict and degrades H/K to unknown', async 
     assert.deepEqual(view.penalty, { threshold: '5000', multiplier: '1200' });
     assert.equal(view.rows.length, 3);
 
+    // K 的契约下限 1000；999、前导零/不足四位一律降级为「未知」。
+    for (const bad of ['999', '0999', '0005']) {
+        const degraded = parseBalance({ ...base, penalty_multiplier: bad });
+        assert.equal(degraded.ok, true);
+        assert.equal(degraded.value.penalty_multiplier, null);
+        assert.deepEqual(balanceRows(degraded.value).penalty, { threshold: '5000', multiplier: null });
+    }
+
     // v1.35 契约两字段必填，但 UI 口径是单字段降级为「未知」，不拒绝整包。
     for (const bad of [undefined, '', '-1', '1.5', 5000]) {
         const degraded = parseBalance({ ...base, penalty_input_threshold: bad, penalty_multiplier: bad });

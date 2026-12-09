@@ -80,6 +80,8 @@ test('parse round-trips a valid envelope and freezes the result', () => {
         key: 'agw_key_abc',
         username: 'alice',
         customKeys: [],
+        // RECORD 未带代际（老信封形态）：解析给空串，表示「还没铸过」。
+        authGeneration: '',
     });
     assert.equal(Object.isFrozen(parsed), true);
 });
@@ -112,7 +114,11 @@ test('unknown extra fields never leak through the parsed record', () => {
         username: 'alice',
         secret_note: 'must-not-survive',
     }));
-    assert.deepEqual(Object.keys(parsed), ['loginCredential', 'key', 'username', 'customKeys']);
+    // 投影只含已知字段（authGeneration 是新增的已知字段，同样必须在列）。
+    assert.deepEqual(
+        Object.keys(parsed),
+        ['loginCredential', 'key', 'username', 'customKeys', 'authGeneration'],
+    );
     assert.equal(parsed.secret_note, undefined);
 });
 

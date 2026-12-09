@@ -365,6 +365,26 @@ function createMockGateway(options = {}) {
                     penalty_multiplier: '2500',
                 });
             }
+            if (req.method === 'GET' && pathName === '/api/plugin/me/account-summary') {
+                // 十三键（admin §5.5.1）：金额是微度整数，与余额面的六位小数
+                // 字符串编码不同。四个 plan_* 同非 null（本地联调覆盖「有套餐」）。
+                const now = Math.floor(Date.now() / 1000);
+                return sendJson(res, 200, {
+                    paid_balance: 0,
+                    project_free_balance: 50000000,
+                    reserved: 0,
+                    debt: 0,
+                    pending_topup: 0,
+                    issuable: 50000000,
+                    last_updated: now,
+                    total_remaining: 48500000,
+                    plan_total: 10000000,
+                    plan_weekly_used: 1500000,
+                    plan_weekly_remaining: 8500000,
+                    plan_expires_at: now + 7 * 24 * 3600,
+                    observed_at: now,
+                });
+            }
             if (req.method === 'GET' && pathName === '/api/plugin/me/usage') {
                 return sendJson(res, 200, { usage: [] });
             }

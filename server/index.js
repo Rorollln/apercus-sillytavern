@@ -91,6 +91,7 @@ async function init(router) {
         clearCustomSourceKey: bindingAdapter.clearCustomSourceKey,
         hasCustomSourceEntries: bindingAdapter.hasCustomSourceEntries,
         retryCustomSync: bindingAdapter.retryCustomSync,
+        backfillAuthGeneration: bindingAdapter.backfillAuthGeneration,
         allowedHosts: readAllowedHosts(),
         gatewayClient,
     });

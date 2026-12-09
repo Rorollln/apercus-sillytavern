@@ -1,8 +1,8 @@
-# Apercus SillyTavern 插件（未接通首版）
+# Apercus SillyTavern 插件（本地实机接入，生产待验收）
 
 本仓库是 Apercus Gateway 面向 SillyTavern 的独立插件项目，已实现 v3 连接/查询面并可在本地实例接入；生产部署仍受 C1 冻结状态与安全前置约束。
 
-网关连接契约设计稿（v1.35：免输码官方网页授权＋插件登录凭据）**文档已合入网关 main（2026-11-19）**。C1 冻结状态以网关仓库为准；**C2 控制面与 C3 授权页已可访问**（2026-12-06 探测：`POST /api/connect/requests` 返回 200、`GET /api/plugin/me` 返回 401）。插件侧 P0–P3 已按 v3 设计实现；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查（`onlineStatus` 有效）。余额查询已打通，但网关当前返回 `wallet_stale=true`，余额数值按契约显示“未知”。界面如实显示未连接状态，不会伪装成功，也不会在浏览器侧保存任何原始 key。
+网关连接契约设计稿（v1.35：免输码官方网页授权＋插件登录凭据）**文档已合入网关 main（2026-11-19）**。C1 冻结状态以网关仓库为准；**C2 控制面与 C3 授权页已可访问**（2026-12-06 探测：`POST /api/connect/requests` 返回 200、`GET /api/plugin/me` 返回 401）。插件侧 P0–P3 已按 v3 设计实现；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查（`onlineStatus` 有效）。余额查询已打通，但网关当前返回 `wallet_stale=true`（通行证为账权权威，旧钱包字段停止维护），面板不推算可用余额：显示生效周额度档位并给出门户账单入口。界面不伪造连接成功；酒馆侧连接状态以 ST 自身报告为准，浏览器侧不保存任何原始 key。
 
 ## 当前状态
 
@@ -13,7 +13,8 @@
 | 网关连接（v3） | 已授权（本地实机） | 2026-12-06 本地 1.19.1 实例完成通行证登录、门户批准、凭据领取与模型接入；ST API 连接检查为“有效的”。C1 冻结与生产门控不受影响 |
 | Key 列表 / 退出登录 | 查询面已打通 | `GET /keys` 实测返回 1 把脱敏 key；`POST /logout` 幂等（未在本地实机触发退出） |
 | 模型选择 | 已接入（本地实机） | `GET /models` 实测 9 个模型；确认后写 `custom_url`/`custom_model`，`deepseek-v4.1-flash` 已接入 Custom 源（切源需确认） |
-| 余额 / 阈值 | 查询面已打通 | `GET /balance` 按 v1.63+ `weekly_quota*` + `wallet_source`/`wallet_stale` 解析；网关当前 `wallet_stale=true`，余额显示“未知”，H/K 正常展示 |
+| 余额 / 阈值 | 查询面已打通 | `GET /balance` 按 v1.63+ `weekly_quota*` 字段与 v1.65+ 的 `wallet_source=pass` / `wallet_stale` 语义解析；网关当前 `wallet_stale=true`，面板不推算剩余，只展示生效周额度档位（`weekly_quota`，与门户 `effective_benefits.weekly_quota` 同源）并给出门户账单入口，H/K 正常展示 |
+| 账户摘要 | 已实现（本地联调） | `GET /account-summary` 读网关 v1.79 十三键（微度整数，六位小数展示），金额与门户同源；403/503 各自降级文案，失败不显示 0。**跨账号防护**：摘要按「绑定代际」配对，代际三路（响应 / `/status` / 发起时）全等才渲染，同名账号重绑后旧余额不会挂在新绑定下；代际随绑定落盘，重启不失效 |
 | 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。生成时预设摘要与条目内容会发送到 `api.apercus.ai`（脱敏非穷尽，不是安全控制） |
 | 上下文计量 | 已实现（stub） | 发送时/面板打开时估算；上限按 ST 聊天补全设置（1.17.0 口径） |
 | Key 保存 / 凭据交付 | 已交付（本地实机） | 仅经网关连接交付；本地实例已写入 `apercus_gateway` 信封，Custom 源使用当前 key；不提供手填 key、共享 key 或任何替代入口 |
@@ -82,7 +83,7 @@ enableServerPlugins: true
 服务端插件只访问两类编译期常量目标（两个 host），不接受请求方传入的 URL、Origin 或目标覆盖：
 
 - 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（防截断规划转发，Bearer 当前 key）
-- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
+- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
 
 目录、余额与规划请求只使用当前 SillyTavern 用户的服务器端连接，不回落到默认用户；未连接时返回 `409 not_connected`。浏览器不保存原始 key、不读取共享 key、不显示 `Authorization`；服务端只把连接契约取得的 key 与登录凭据写入两个专用 secret 命名空间（见下）。
 
@@ -104,7 +105,7 @@ Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用
 - 登录凭据 TTL＝滑动 7 天＋**绝对上限 30 天**（到期需重新网页授权）；网关 key 重置不断开连接——插件在 `/plan` 遇数据面 401 或周期性探活时凭登录凭据刷新 key，并同步更新插件写入的 Custom 源 key（用户自有的 Custom 凭据不动）；
 - 断开：插件「退出登录」（仅撤销本次登录）或门户「退出所有酒馆插件」（撤销该账号全部插件登录凭据）；不改门户会话与 key；插件退出/登录失效时只清除**自己写入**的两个命名空间条目。
 
-**控制面已上线（2026-12-06 探测：`POST /api/connect/requests` 返回 200、`GET /api/plugin/me` 返回 401），真实 `/connect` 不再 502；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查，Key/模型查询面实测可用，余额因 `wallet_stale=true` 显示“未知”。单元测试仍为 stub/fixture，不代表通用验收。**
+**控制面已上线（2026-12-06 探测：`POST /api/connect/requests` 返回 200、`GET /api/plugin/me` 返回 401），真实 `/connect` 不再 502；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查，Key/模型查询面实测可用，余额按 `wallet_stale=true` 语义展示档位与门户入口。单元测试仍为 stub/fixture，不代表通用验收。**
 
 **仿冒识别与自改免责**：官方插件**绝不**在自身 UI 内收集账号登录凭据（要求你在插件里输入登录码/密码的均为仿冒）；**如果你没有刚在酒馆里点「连接 Apercus」，不要批准任何弹出来的授权页**——授权页会交付完整账号 key 权限，请从自己发起的入口进入并逐项核对；安装渠道仅限本仓库发布；用户自行修改的版本不在支持与责任范围。
 
@@ -160,7 +161,7 @@ npm run check
 - 代码对照本地 SillyTavern **1.17.0** 源码核对（`getContext`、事件名、custom source、secrets、`#leftSendForm`），并在本地 1.17.0 实例完成安装加载与 UI 冒烟；2026-12-06 又在本地 **1.19.1** 实例完成真实网关连接、模型接入与查询面联调（非通用验收）。**1.19.0 未核对**。本仓库不声明支持未验证的版本。
 - 部署前置：多用户隔离需 ST `enableUserAccounts: true`（反代认证不能替代）；DNS rebinding / 宿主防护需 `hostWhitelist` 或认证反代（详见「部署前置」）。不要直接暴露到公网，也不要以此插件替代 SillyTavern 自身的登录保护。
 - 插件不解除 Apercus Gateway 的数据面公网暴露闸门；网关部署约束以其仓库的 `docs/runtime-security.md` 为准。
-- 在 C1 契约冻结、C2/C3 交付确认前，本插件**不得用于生产**（控制面已可访问，但实机联调与安全前置尚未完成）。
+- 在 C1 契约冻结、C2/C3 交付确认、正式验收与安全前置完成前，本插件**不得用于生产**（控制面已可访问，本地实机联调只作冒烟，不替代验收）。
 
 ## 许可
 

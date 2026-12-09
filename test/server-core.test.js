@@ -642,6 +642,7 @@ test('registerRoutes wires the exact fixed paths and methods', () => {
         'GET /keys',
         'GET /models',
         'GET /balance',
+        'GET /account-summary',
         'POST /login',
         'POST /plan',
         'POST /apply-model',

@@ -11,15 +11,15 @@
 
 ## 0. 部署门控（必须先满足）
 
-- 部署前逐项确认 **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**。当前真实 `gateway.apercus.ai` 的 `POST /api/connect/requests` 已返回 200、`GET /api/plugin/me` 返回 401（缺少 Bearer 凭据），控制面已挂载；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查，Key/模型查询面实测可用，余额因 `wallet_stale=true` 显示“未知”。生产部署仍需确认 C1 冻结与第 2 节安全前置。
-- 部署后先用真实网页授权走通「连接 → 门户批准 → 插件领取」；`GET /status` 的 200 不代表已登录，`connected` 恒 false，`state=authorized` 也不等于酒馆已连接。
+- 部署前逐项确认 **C1 契约已冻结**、**C2 后端已交付**、**C3 授权页已上线**。当前真实 `gateway.apercus.ai` 的 `POST /api/connect/requests` 已返回 200、`GET /api/plugin/me` 返回 401（缺少 Bearer 凭据），控制面已挂载；本地 1.19.1 实例已完成通行证登录、门户批准、模型接入与 ST API 连接检查，Key/模型查询面实测可用，余额按 `wallet_stale=true` 语义展示档位并指向门户。生产部署仍需确认 C1 冻结、C2/C3 交付与第 2 节安全前置。
+- 部署后先用真实网页授权走通「连接 → 门户批准 → 插件领取」；`GET /status` 的 200 不代表已登录，`connected` 恒 false，`state=authorized` 也不等于酒馆已连接。本地 1.19.1 冒烟已验证该链路，但不替代正式验收。
 
 ## 1. 安装
 
 - UI：复制 `ui/` 内容到 `<ST>/data/<handle>/extensions/apercus-gateway/`。
 - Server：复制 `server/` 内容到 `<ST>/plugins/apercus-gateway/`，并在 `config.yaml` 设置 `enableServerPlugins: true` 后重启。
 - 本仓库根不是 UI 扩展仓库，不能用仓库根 URL 直接安装。
-- 仅按 SillyTavern **1.17.0** 源码核对并在本地实例冒烟；未核对/未声明支持 1.19.0。
+- 源码按 SillyTavern **1.17.0** 核对；本地 1.17.0 与 1.19.1 实例冒烟（后者含真实网关连接，非通用验收）。未逐一核对其他版本，不声明支持未实测版本。
 
 ## 2. 安全前置
 

@@ -28,6 +28,7 @@ const KEYS_PATH = '/api/plugin/me/keys';
 const ME_KEY_PATH = '/api/plugin/me/key';
 const MODELS_PATH = '/api/plugin/me/models';
 const BALANCE_PATH = '/api/plugin/me/balance';
+const SUMMARY_PATH = '/api/plugin/me/account-summary';
 
 const GATEWAY_HOST = 'gateway.apercus.ai';
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -43,6 +44,7 @@ const KEYS_CODE = 'plugin_keys_fetch_failed';
 const ME_KEY_CODE = 'plugin_key_fetch_failed';
 const MODELS_CODE = 'plugin_models_fetch_failed';
 const BALANCE_CODE = 'plugin_balance_fetch_failed';
+const SUMMARY_CODE = 'plugin_summary_fetch_failed';
 
 const MESSAGE_START_FAILED = '连接发起失败：网关不可用或响应无效，请稍后重试。';
 const MESSAGE_POLL_FAILED = '连接状态查询失败：网关不可用或响应无效，请稍后重试。';
@@ -52,6 +54,7 @@ const MESSAGE_KEYS_FAILED = '网关 key 列表查询失败：网关不可用或�
 const MESSAGE_ME_KEY_FAILED = '网关 key 刷新失败：网关不可用或响应无效。';
 const MESSAGE_MODELS_FAILED = '网关模型目录查询失败：网关不可用或响应无效。';
 const MESSAGE_BALANCE_FAILED = '网关余额查询失败：网关不可用或响应无效。';
+const MESSAGE_SUMMARY_FAILED = '网关账户摘要查询失败：网关不可用或响应无效。';
 
 const MAX_QUERY_KEYS = 100;
 const MAX_QUERY_MODELS = 500;
@@ -75,6 +78,13 @@ const MODALITIES = new Set(['text', 'image', 'embedding', 'tts', 'video']);
 const AMOUNT_RE = /^\d+\.\d{6}$/;
 const QUOTA_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+// 错误信封只取 error.code 用于 (status, code) 二元组白名单：账户摘要面的
+// 403/503 降级要靠它决定「透传」还是「折叠」。code 是机器可读标识，形状收紧。
+const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
+
+// 账户摘要十三键里的金额是 JSON 整数（微度），与余额面的六位小数字符串不同；
+// 判定用 Number.isSafeInteger（超 2^53-1 已丢精度，必须整包拒绝）。
+
 // 上游 key 列表契约禁止明文 key。即便网关契约漂移，明文形态字段名一旦出现
 // 就整包拒绝（fail-closed），绝不把可能为明文的值序列化给浏览器。
 const KEY_PLAINTEXT_FIELDS = Object.freeze(['key', 'secret', 'plaintext']);
@@ -89,6 +99,14 @@ class GatewayClientError extends Error {
         this.unauthorized = !!(options && options.unauthorized === true);
         // 响应形态不符合契约：core 映射为 502 upstream_invalid_response。
         this.invalidShape = !!(options && options.invalidShape === true);
+        // 上游非 2xx 的状态码与（可能为空的）error.code。只有账户摘要面用它做
+        // (status, code) 二元组判定；0 与空串表示「没拿到」。
+        this.upstreamStatus = (options && Number.isInteger(options.upstreamStatus))
+            ? options.upstreamStatus
+            : 0;
+        this.upstreamCode = (options && typeof options.upstreamCode === 'string')
+            ? options.upstreamCode
+            : '';
     }
 }
 
@@ -139,6 +157,28 @@ function requireObservedAt(value, makeInvalid) {
         || Number.isNaN(Date.parse(value))) {
         throw makeInvalid();
     }
+    return value;
+}
+
+// 账户摘要的金额：非负 JSON 整数微度，上界 2^53-1（超出即丢精度）。
+// 字符串形态（余额面的编码）在这里是形态错误，不是可容忍的变体。
+function requireMicro(value, makeInvalid) {
+    if (!Number.isSafeInteger(value) || value < 0) throw makeInvalid();
+    return value;
+}
+
+// plan_* 四键：契约允许整组为 null（无套餐），但单键 null 与整数混排是契约外
+// 形态——单键合法性在此判，整组一致性由调用方判。
+function requireOptionalMicro(value, makeInvalid) {
+    if (value === null) return null;
+    return requireMicro(value, makeInvalid);
+}
+
+// plan_expires_at 是时间戳，0 表示「未知」而非合法时刻——契约要求 ≥ 1。
+// 复用 requireMicro 的 ≥0 会放行 0，与其余三个金额键的语义对齐时漏掉这一个。
+function requireOptionalMillis(value, makeInvalid) {
+    if (value === null) return null;
+    if (!Number.isSafeInteger(value) || value < 1) throw makeInvalid();
     return value;
 }
 
@@ -223,8 +263,14 @@ function createGatewayClient(deps) {
     }
 
     // 单次调用：固定 URL + redirect:error + AbortController 总超时。
-    // 期望状态码 → 有界读取 + JSON.parse；其他状态码 → cancel 正文后返回
-    // { ok:false, status }；网络/超时 → makeError，坏 JSON → makeParseError。
+    // 期望状态码 → 有界读取 + JSON.parse；其他状态码 → 有界读取后只抽
+    // error.code（不透出 message/正文，见下）→ { ok:false, status, errorCode }；
+    // 网络/超时 → makeError，坏 JSON → makeParseError。
+    //
+    // 非期望状态码为什么要读体：账户摘要面要把上游 403/503 按错误码折叠/透传，
+    // 丢掉体就只剩状态码，无法区分「账号关系不可用」与「额度服务不可用」。
+    // 只取 error.code 且形状校验，message 与其余键一律丢弃——上游错误正文
+    // 不进错误对象、不进日志、不回显（AGENTS.md 规则 4）。
     async function requestJson(url, init, makeError, expectedStatus, makeParseError) {
         const parseError = typeof makeParseError === 'function' ? makeParseError : makeError;
         const controller = new AbortController();
@@ -248,8 +294,21 @@ function createGatewayClient(deps) {
                 throw makeError();
             }
             if (response.status !== expectedStatus) {
-                cancelBody(response);
-                return { ok: false, status: response.status };
+                // 状态码语义不能依赖读完错误体：调用方对 401（登录失效）与
+                // poll 的 404（已消费/过期）只看 status。错误体慢/挂住/超限时
+                // 若先 await 读体，这两条路径会退化成超时错误，语义被改写。
+                // 所以先取一次状态码快照，读体失败就带着它返回。
+                const statusSnapshot = response.status;
+                let errorCode = '';
+                try {
+                    errorCode = await Promise.race([
+                        readErrorCode(response),
+                        timeoutPromise,
+                    ]);
+                } catch {
+                    errorCode = '';
+                }
+                return { ok: false, status: statusSnapshot, errorCode };
             }
             const text = await Promise.race([
                 responseText(response, makeError),
@@ -267,6 +326,27 @@ function createGatewayClient(deps) {
             throw makeError();
         } finally {
             clearTimeout(timer);
+        }
+    }
+
+    // 非期望状态码的响应体：有界读取，只返回形状合法的 error.code（否则空串）。
+    // 任何失败（无体、超限、坏 JSON、形状不符）都只是「拿不到码」，绝不让它
+    // 变成新的错误路径——状态码本身已经够调用方决定主语义。
+    async function readErrorCode(response) {
+        try {
+            const text = await responseText(response, () => new Error('body'));
+            let parsed;
+            try {
+                parsed = JSON.parse(text);
+            } catch {
+                return '';
+            }
+            if (!isPlainObject(parsed) || !isPlainObject(parsed.error)) return '';
+            const code = parsed.error.code;
+            if (typeof code !== 'string' || !ERROR_CODE_RE.test(code)) return '';
+            return code;
+        } catch {
+            return '';
         }
     }
 
@@ -454,6 +534,8 @@ function createGatewayClient(deps) {
 
     // 查询面通用 GET：固定 URL、Bearer 登录凭据、严格解析；401 → unauthorized
     // 标记（core 清本地登录），其他失败 → 固定错误。响应体仍走 512KB 有界读取。
+    // 失败时把上游 error.code 挂到错误对象上（upstreamCode），供账户摘要面做
+    // (status, code) 二元组判定；其余查询面不看它，行为不变。
     async function queryGet(path, loginCredential, code, message, project) {
         const makeError = () => new GatewayClientError(code, message);
         const makeInvalid = () => new GatewayClientError(code, message, { invalidShape: true });
@@ -475,7 +557,10 @@ function createGatewayClient(deps) {
             if (outcome.status === 401) {
                 throw new GatewayClientError(code, message, { unauthorized: true });
             }
-            throw makeError();
+            throw new GatewayClientError(code, message, {
+                upstreamStatus: outcome.status,
+                upstreamCode: outcome.errorCode || '',
+            });
         }
         return project(outcome.parsed, makeInvalid);
     }
@@ -578,6 +663,51 @@ function createGatewayClient(deps) {
         });
     }
 
+    // GET /api/plugin/me/account-summary：十三键账户摘要（admin §5.5.1）。
+    // 金额是**微度为单位的 JSON 整数**，不是余额面的六位小数字符串——两套面
+    // 的编码不同，不能复用 requireAmount。
+    //
+    // 四个 plan_* 必须同 null 或同非 null：一半有值一半没有是契约外的形态，
+    // 整包拒绝而不是猜。observed_at 是本面唯一的非负且非零整数（它是票面
+    // 新鲜度依据，0 等于「未知」，不可当有效值）。超 2^53-1 整包拒绝。
+    async function fetchAccountSummary(loginCredential) {
+        return queryGet(
+            SUMMARY_PATH,
+            loginCredential,
+            SUMMARY_CODE,
+            MESSAGE_SUMMARY_FAILED,
+            (payload, invalid) => {
+                if (!isPlainObject(payload)) throw invalid();
+                const money = {
+                    paid_balance: requireMicro(payload.paid_balance, invalid),
+                    project_free_balance: requireMicro(payload.project_free_balance, invalid),
+                    reserved: requireMicro(payload.reserved, invalid),
+                    debt: requireMicro(payload.debt, invalid),
+                    pending_topup: requireMicro(payload.pending_topup, invalid),
+                    issuable: requireMicro(payload.issuable, invalid),
+                    last_updated: requireMicro(payload.last_updated, invalid),
+                    total_remaining: requireMicro(payload.total_remaining, invalid),
+                };
+                const plan = {
+                    plan_total: requireOptionalMicro(payload.plan_total, invalid),
+                    plan_weekly_used: requireOptionalMicro(payload.plan_weekly_used, invalid),
+                    plan_weekly_remaining: requireOptionalMicro(payload.plan_weekly_remaining, invalid),
+                    plan_expires_at: requireOptionalMillis(payload.plan_expires_at, invalid),
+                };
+                const planValues = Object.values(plan);
+                const filled = planValues.filter((value) => value !== null).length;
+                if (filled !== 0 && filled !== planValues.length) throw invalid();
+                const observedAt = payload.observed_at;
+                if (!Number.isSafeInteger(observedAt) || observedAt < 1) throw invalid();
+                return {
+                    ...money,
+                    ...plan,
+                    observed_at: observedAt,
+                };
+            },
+        );
+    }
+
     return {
         startConnect,
         pollConnect,
@@ -587,6 +717,7 @@ function createGatewayClient(deps) {
         fetchMeKey,
         fetchModels,
         fetchBalance,
+        fetchAccountSummary,
     };
 }
 

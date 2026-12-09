@@ -67,6 +67,8 @@ const state = {
     connectError: null,
     // G7：授权态下的周期 /status 刷新（触发服务端 1h 机会式探活/续期）。
     statusRefreshTimer: null,
+    // 当前定时器用的周期（展开期 60s / 收起 60min）；变化时重建 interval。
+    statusRefreshMs: 0,
     // G11：自动开窗被浏览器拦截 → true；轮询期间保留回退提示不被覆盖。
     connectFallback: false,
     // G2：保存路径降级（无 script.js saveSettings / 无法确认 SETTINGS_UPDATED）。
@@ -76,6 +78,13 @@ const state = {
     // 清空 keys/models/balance/上下文缓存并重新拉取；旧世代在途响应丢弃。
     authIdentity: null,
     authGeneration: 0,
+    // 账户摘要（v1.79）：summary 只在代际三路全等时才渲染；summaryGeneration
+    // 是最近一次 /status 确认过的非空代际——空串表示「还不知道」，此时不取数、
+    // 不渲染。summaryPending 防重复请求，summaryError 存降级文案。
+    summary: null,
+    summaryGeneration: '',
+    summaryError: null,
+    summaryPending: false,
 };
 
 // 连接按钮旁的用户披露（规格：30 天有效期 + 门户断开指引）。
@@ -131,6 +140,9 @@ let evaluateSeq = 0;
 // H4：/status 响应序号；只接受最新一次请求的结果，避免旧账号的迟到状态
 // 覆盖新账号（账号切换判定本身来自 /status）。
 let statusRequestSeq = 0;
+// 最近一次 /status 的 promise：焦点回调要等「最新那一次」落定，而不是等自己
+// 发的那一次（周期刷新可能抢占它，而被抢占的那次不会更新 state.status）。
+let statusInflight = Promise.resolve();
 let modelRequestSeq = 0;
 // W8：预设应用计数。接入等待期间预设被切换时，旧快照不得回滚覆盖新预设。
 let presetChangeSeq = 0;
@@ -256,12 +268,50 @@ function buildPanel() {
     const keysNote = h('p', 'ag-note', '登录后可用。');
 
     const modelsTitle = h('h5', 'ag-section-title', '选择模型（Custom 源）');
-    const modelsList = h('div', 'ag-list');
+    const modelsList = h('div', 'ag-list ag-model-picker');
+    const modelsSelect = h('select', 'text_pole ag-model-select');
+    modelsSelect.id = 'apercus_gateway_model_select';
+    modelsSelect.setAttribute('aria-label', '选择模型（Custom 源）');
+    modelsSelect.disabled = true;
+    const modelsReapply = h('button', 'menu_button ag-reapply', '重新接入当前模型');
+    modelsReapply.type = 'button';
+    modelsReapply.disabled = true;
+    modelsReapply.addEventListener('click', () => {
+        const settings = freshChatSettings();
+        const currentModel = settings && typeof settings.custom_model === 'string'
+            ? settings.custom_model : null;
+        if (!currentModel || !state.models) return;
+        const item = state.models.items.find((entry) => entry.name === currentModel);
+        if (!item || !L.isModelSelectable(item, true)) {
+            renderModels();
+            return;
+        }
+        openModelDialog(currentModel, modelsReapply);
+    });
+    modelsList.append(modelsSelect, modelsReapply);
+    modelsSelect.addEventListener('change', () => {
+        const name = modelsSelect.value;
+        const item = state.models && state.models.items.find((entry) => entry.name === name);
+        if (!item || !L.isModelSelectable(item, true)) {
+            renderModels();
+            return;
+        }
+        openModelDialog(name, modelsSelect);
+    });
     const modelsNote = h('p', 'ag-note', '登录后可用。');
 
     const balanceTitle = h('h5', 'ag-section-title', '额度（只读快照）');
     const balanceList = h('div', 'ag-list');
     const balanceNote = h('p', 'ag-note');
+
+    // 账户摘要区块：与余额分开，因为来源不同（通行证账户面 vs 旧钱包面），
+    // 且摘要有代际守卫——未确认代际时整块隐藏，不留可能属于上一账号的数字。
+    const summaryTitle = h('h5', 'ag-section-title', '账户摘要（通行证）');
+    const summaryList = h('div', 'ag-list');
+    const summaryNote = h('p', 'ag-note');
+    const summaryBlock = h('div', 'ag-summary-block');
+    summaryBlock.hidden = true;
+    summaryBlock.append(summaryTitle, summaryList, summaryNote);
 
     const meterTitle = h('h5', 'ag-section-title', '上下文用量（估算）');
     const meterLine = h('p', 'ag-meter', '登录后可用。');
@@ -292,6 +342,7 @@ function buildPanel() {
         balanceTitle,
         balanceNote,
         balanceList,
+        summaryBlock,
         meterTitle,
         meterLine,
         meterNote,
@@ -302,11 +353,26 @@ function buildPanel() {
 
     // ST 在 document 上监听 .inline-drawer-toggle 并执行 slideToggle；这里只
     // 补键盘操作与 aria-expanded 同步（等 ST 更新完 icon class 再读状态）。
+    //
+    // 三条入口（页头点击、ST 的 inline-drawer-toggle 事件、键盘 Enter/Space）
+    // 都汇到这里，所以展开时的「重新校验一次 + 取一次摘要」挂在这一处即可，
+    // 不用在每个入口各写一遍、也不会漏掉常规抽屉展开。
+    let drawerExpanded = false;
     const syncDrawerAria = () => {
-        headerToggle.setAttribute(
-            'aria-expanded',
-            drawerIcon.classList.contains('up') ? 'true' : 'false',
-        );
+        const expanded = drawerIcon.classList.contains('up');
+        headerToggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        if (expanded && !drawerExpanded) {
+            // 展开即重新校验：短轮询的残余窗口（≤1 周期）在用户主动看面板时
+            // 立即收窄到 0。同时按新周期重建 timer（60min → 60s）。
+            void refreshStatus();
+            void refreshAccountSummary();
+        }
+        // 周期表按「可见性」重建，不看当前是否已经授权：先前状态读失败时
+        // state.status 还是 null，若这里被 isAuthorized 挡住，表就停在展开
+        // 前的 60min（或根本没建），而用户正盯着一个展开的面板。未授权时
+        // refreshStatus 拿到结果后会自己 stopStatusRefresh，不需要在这里挡。
+        ensureStatusRefresh(true);
+        drawerExpanded = expanded;
     };
     headerToggle.addEventListener('click', () => {
         window.setTimeout(syncDrawerAria, 0);
@@ -325,7 +391,12 @@ function buildPanel() {
     logoutButton.addEventListener('click', () => { void doLogout(); });
     keysButton.addEventListener('click', () => { void refreshKeys(); });
     modelsButton.addEventListener('click', () => { void refreshModels(); });
-    balanceButton.addEventListener('click', () => { void refreshBalance(); });
+    balanceButton.addEventListener('click', () => {
+        // 「刷新额度」同时刷两块：用户按的是「拿最新数字」，只刷一半会让摘要
+        // 停在旧快照上，而它恰是主数字。
+        void refreshBalance();
+        void refreshAccountSummary();
+    });
     infoButton.addEventListener('click', () => openInfo(infoButton));
 
     return {
@@ -349,8 +420,13 @@ function buildPanel() {
         keysList,
         modelsNote,
         modelsList,
+        modelsSelect,
+        modelsReapply,
         balanceNote,
         balanceList,
+        summaryBlock,
+        summaryList,
+        summaryNote,
         meterTitle,
         meterLine,
         meterNote,
@@ -516,6 +592,8 @@ function buildModelDialog() {
         // 响应可能先到；不能等 close 事件才识别“用户已取消”。
         modelRequestSeq += 1;
         modelDialog.close();
+        // 下拉框在确认前已被用户改成待选模型；取消后回到当前模型。
+        renderModels();
     });
     modelDialog.addEventListener('cancel', () => {
         // Esc 关闭：cancel 事件先于 close 派发，同样作废在途确认。
@@ -525,6 +603,8 @@ function buildModelDialog() {
     modelDialog.addEventListener('close', () => {
         // I3：关闭弹窗即作废在途确认（等待 /apply-model 返回后不得再切源）。
         modelRequestSeq += 1;
+        // Esc/点遮罩关闭时同样把下拉框还原到当前已接入模型。
+        renderModels();
         if (modelOpener && typeof modelOpener.focus === 'function') modelOpener.focus();
         modelOpener = null;
         modelDialogName = null;
@@ -537,6 +617,7 @@ function openModelDialog(modelName, opener) {
     const settings = freshChatSettings();
     if (!settings) {
         agToast('warning', '无法读取酒馆对话补全设置，模型选择不可用。');
+        renderModels();
         return;
     }
     modelOpener = opener || null;
@@ -990,6 +1071,12 @@ function openPanel() {
     // 快捷按钮打开面板时展开本插件折叠块；用户仍可点标题栏重新收起。
     if (els.drawerIcon && els.drawerIcon.classList.contains('down')) {
         els.headerToggle.click();
+    } else if (els.drawerIcon && els.drawerIcon.classList.contains('up')) {
+        // 插件块已经是展开态（外层扩展抽屉先前被关掉过，内层 icon 仍是 up）：
+        // 此时点 header 只会把它收起来，不会触发 inline-drawer-toggle，摘要
+        // 就一直不会取。这里补一次与展开等价的取数。
+        void refreshAccountSummary();
+        ensureStatusRefresh(true);
     }
     window.setTimeout(() => {
         els.panel.scrollIntoView({ block: 'center' });
@@ -1071,10 +1158,16 @@ function clearAuthorizedCaches() {
     state.balance = null;
     state.balanceError = null;
     state.contextMeter = { used: null, max: null };
+    // 摘要也属「某条绑定下的数据」，必须随世代清掉：它是唯一会被渲染成
+    // 具体金额的区块，残留等于把上一个账号的钱数画在新绑定下。
+    state.summary = null;
+    state.summaryError = null;
+    state.summaryGeneration = '';
     // 旧世代请求的 pending 标记一并复位；旧响应返回时会因世代不符被丢弃。
     state.keysPending = false;
     state.modelsPending = false;
     state.balancePending = false;
+    state.summaryPending = false;
 }
 
 // H4：授权态身份判定。服务端不返回登录凭据，以 username 为账号标识；每次
@@ -1098,8 +1191,26 @@ function noteAuthorizedIdentity(value) {
 
 async function refreshStatus() {
     if (!els) return;
-    els.statusLine.textContent = '正在读取插件状态…';
+    try {
+        els.statusLine.textContent = '正在读取插件状态…';
+    } catch {
+        // 宿主 DOM 异常不得阻断刷新本身。
+    }
     const seq = ++statusRequestSeq;
+    // 刷新是「尽力而为」：全部调用点都是 void（周期 timer、各处触发），没有
+    // 一处处理异常。渲染阶段抛错若原样传出，会变成无人等待的未处理拒绝。
+    // 这里用两条独立链条：statusInflight 供焦点回调等待（必须永不拒绝），
+    // 刷新本身仍在这里把异常收住。
+    const run = refreshStatusInner(seq);
+    statusInflight = run.then(() => undefined, () => undefined);
+    try {
+        await run;
+    } catch {
+        // 本轮状态没算完，留给下一轮刷新。
+    }
+}
+
+async function refreshStatusInner(seq) {
     const result = await request('/status');
     if (seq !== statusRequestSeq) return;
     if (!result.ok) {
@@ -1133,7 +1244,10 @@ function statusStateLabel(value) {
         case 'pending':
             return '等待网页授权';
         case 'invalid':
-            return '登录已失效';
+            // 暂态与终态的主状态行必须一致地区分：紧挨着它的登录提示在暂态时
+            // 写「正在确认登录状态…」，主行若仍写「登录已失效」，同一个面板
+            // 会自相矛盾。
+            return value.reason === 'login_invalid_pending' ? '正在确认登录状态' : '登录已失效';
         default:
             return '未连接';
     }
@@ -1152,11 +1266,17 @@ function renderStatus() {
         els.loginNote.textContent = '尚未取得后端状态；连接请求可能直接返回错误。';
         els.logoutButton.hidden = true;
         state.wasAuthorized = false;
-        stopStatusRefresh();
+        // 状态读失败不能永久停表：停掉的话一次网络抖动就让「换绑发现」彻底
+        // 失效，防护形同不存在。这里保留周期（下次展开也会重建），只把本轮
+        // 的渲染降级。
+        state.summary = null;
+        state.summaryGeneration = '';
+        state.summaryError = null;
         setQueryButtonsDisabled(true);
         renderKeys();
         renderModels();
         renderBalance();
+        renderAccountSummary();
         renderContextMeter();
         updateQuick();
         renderAntitrunc();
@@ -1165,9 +1285,17 @@ function renderStatus() {
 
     const value = state.status.value;
     const authorized = L.isAuthorized(state.status);
+    // 暂态失效（服务端已知登录坏了、本地收尾还没落定）：既不能按 authorized
+    // 继续显示，也不能按终态处理——收尾可能马上成功。UI 侧只做两件事：保留
+    // 有界复查（下面 ensureStatusRefresh），不动用户的任何设置。
+    const transientInvalid = value.state === 'invalid'
+        && value.reason === 'login_invalid_pending';
     // W9/W10：登录失效时按服务端确认的 Custom 清理结果处理：Custom 已清
     // 且 URL 仍指向网关 → 清空；Custom 未确认清理 → 强制清空 Custom URL，
     // 防止残留的网关 key 被发往第三方或重新激活的用户 key 被发往网关。
+    // **只对终态 login_invalidated 执行**：暂态时清理还没落定，其旗标必然是
+    // false/缺省，据此强清会抹掉用户自配的第三方 URL/模型，而那条绑定下一
+    // 拍就可能被正常清掉。
     if (value.state === 'invalid' && value.reason === 'login_invalidated') {
         void clearCustomUrlAfterLoginClear(value.custom_cleared !== true);
     }
@@ -1175,6 +1303,37 @@ function renderStatus() {
     // 缓存后再重新拉取。未授权时身份置空，下一次授权按新世代处理。
     const accountChanged = authorized ? noteAuthorizedIdentity(value) : false;
     if (!authorized) state.authIdentity = null;
+    // 账户摘要的代际记账：/status 给的是「这条绑定现在的身份」。与已记下的
+    // 不同（含变空）→ 已渲染的摘要立即清空。这正是「第二个标签用同名账号
+    // 重绑」在本标签的发现路径：username 可能一样，代际一定变。
+    const nextSummaryGeneration = authorized
+        && typeof value.auth_generation === 'string' ? value.auth_generation : '';
+    let summaryGenerationChanged = false;
+    if (nextSummaryGeneration !== state.summaryGeneration) {
+        state.summaryGeneration = nextSummaryGeneration;
+        state.summary = null;
+        state.summaryError = null;
+        // 余额面同样按账号取数（stale 模式渲染的是生效档位），不能跨绑定残留。
+        // 代际变了就是换了一条绑定，哪怕 username 相同。
+        state.balance = null;
+        state.balanceError = null;
+        // 旧绑定的在途响应回来时要被丢弃：世代计数一并推进，与身份切换同路。
+        // pending 必须一并复位——推进世代后旧响应在守卫处提前返回，不会再清
+        // pending；不清就等于把四个按钮永久锁死（摘要面还会因 summaryPending
+        // 恒真而彻底不再取数）。
+        state.authGeneration += 1;
+        // 旧绑定的缓存必须清掉：只补发查询的话，B 的响应回来之前 A 的脱敏
+        // Key 与模型目录仍会渲染在 B 的状态下。
+        state.keys = null;
+        state.keysError = null;
+        state.models = null;
+        state.modelsError = null;
+        state.keysPending = false;
+        state.modelsPending = false;
+        state.balancePending = false;
+        state.summaryPending = false;
+        summaryGenerationChanged = true;
+    }
     // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
     // 酒馆侧连接。服务端固定 unknown，UI 在 ctx.onlineStatus 可用时读取 ST
     // 自身三态（connected/disconnected/unknown）；不可用则不显示“已连接”。
@@ -1202,6 +1361,10 @@ function renderStatus() {
         els.loginNote.textContent = '已授权（不等于已连接：模型连接状态以酒馆为准）。';
     } else if (value.state === 'pending') {
         els.loginNote.textContent = '等待网关网页授权…';
+    } else if (transientInvalid) {
+        // 暂态：不下「已失效」的定论，也不引导用户重新连接（那会打断正在
+        // 落地的清理）。等有界复查给出终态或恢复正常。
+        els.loginNote.textContent = '正在确认登录状态…';
     } else if (value.state === 'invalid') {
         els.loginNote.textContent = '登录已失效或连接未完成，请重新点击“连接 Apercus”。';
     } else {
@@ -1223,6 +1386,7 @@ function renderStatus() {
     renderKeys();
     renderModels();
     renderBalance();
+    renderAccountSummary();
     renderContextMeter();
     // H4：身份变化（首次授权/换账号）时清空缓存并自动拉一遍 key/模型/额度
     // （用户无需逐个点刷新）；同一账号的周期刷新不重复清空/重拉。
@@ -1230,7 +1394,17 @@ function renderStatus() {
         void refreshKeys();
         void refreshModels();
         void refreshBalance();
+        void refreshAccountSummary();
         void estimateContextMeter();
+    } else if (authorized && summaryGenerationChanged) {
+        // 仅代际变了（同账号重绑，username 相同所以 accountChanged 为假）：
+        // 被清空的缓存都得重取。漏掉任何一个，那一块就会一直空着——周期轮询
+        // 只刷新 /status，不补这些面。Key 与模型目录同样按账号取数（脱敏 key
+        // 上挂的是上一个账号的身份），也在换代时被清掉了。
+        void refreshKeys();
+        void refreshModels();
+        void refreshBalance();
+        void refreshAccountSummary();
     }
     if (authorized) state.wasAuthorized = true;
     else state.wasAuthorized = false;
@@ -1242,7 +1416,10 @@ function renderStatus() {
         startConnectPolling();
     }
     // G7：授权态周期刷新；其他状态清理 interval。
-    ensureStatusRefresh(authorized);
+    // 暂态失效也要留表：仅靠「用户下次展开/刷新」来收敛，会把一个稍后自动
+    // 落定的清理拖成永久停在「正在确认登录状态」。短周期复查有界（一个
+    // interval 周期），到点由服务端给出终态或恢复正常。
+    ensureStatusRefresh(authorized || transientInvalid);
     updateQuick();
     renderAntitrunc();
 }
@@ -1252,6 +1429,10 @@ function setQueryButtonsDisabled(disabled) {
     els.keysButton.disabled = disabled || state.keysPending;
     els.modelsButton.disabled = disabled || state.modelsPending;
     els.balanceButton.disabled = disabled || state.balancePending;
+    if (els.summaryBlock) {
+        // 摘要没有独立按钮（随展开与身份变化自动取），这里只保持一致性。
+        els.summaryBlock.setAttribute('aria-busy', state.summaryPending ? 'true' : 'false');
+    }
 }
 
 function updateQuick() {
@@ -1295,12 +1476,30 @@ function startConnectPolling() {
 // G7：授权态每 60 分钟刷新一次 /status，触发服务端 1h 机会式登录探活/续期。
 // logout / 失效 / 页面卸载都必须清掉这个 interval。
 const STATUS_REFRESH_MS = 60 * 60 * 1000;
+// 摘要区块展开且已授权时的短周期：换绑发现延迟从「最多 1 小时」压到「最多
+// 1 分钟」。这是减少窗口，不是消除——残余窗口（≤1 个轮询周期，后台标签页
+// 被节流时更长）是设计上接受的，验收按此写。
+const STATUS_REFRESH_ACTIVE_MS = 60 * 1000;
 
 function stopStatusRefresh() {
     if (state.statusRefreshTimer !== null) {
         window.clearInterval(state.statusRefreshTimer);
         state.statusRefreshTimer = null;
     }
+    // 一并复位周期标记：否则「展开→收起」后 wanted 又变回旧值，新建的 timer
+    // 会沿用上一次的周期（短周期不会收回去）。
+    state.statusRefreshMs = 0;
+}
+
+function statusRefreshIntervalMs() {
+    // 展开态由 ST 的 icon class 表达（up），但内层 icon 为 up 不等于用户看得见：
+    // ST 的外层扩展抽屉（#rm_extensions_block）有自己的 closedDrawer 类，关掉它
+    // 时内层 class 不会跟着变。两者都判定，否则整块面板藏起来后 60s 短周期
+    // 还会一直跑。
+    const inlineUp = !!(els && els.drawerIcon && els.drawerIcon.classList.contains('up'));
+    const outer = document.getElementById('rm_extensions_block');
+    const outerClosed = !!(outer && outer.classList.contains('closedDrawer'));
+    return inlineUp && !outerClosed ? STATUS_REFRESH_ACTIVE_MS : STATUS_REFRESH_MS;
 }
 
 function ensureStatusRefresh(authorized) {
@@ -1308,8 +1507,11 @@ function ensureStatusRefresh(authorized) {
         stopStatusRefresh();
         return;
     }
-    if (state.statusRefreshTimer !== null) return;
-    state.statusRefreshTimer = window.setInterval(() => { void refreshStatus(); }, STATUS_REFRESH_MS);
+    const wanted = statusRefreshIntervalMs();
+    if (state.statusRefreshTimer !== null && state.statusRefreshMs === wanted) return;
+    stopStatusRefresh();
+    state.statusRefreshMs = wanted;
+    state.statusRefreshTimer = window.setInterval(() => { void refreshStatus(); }, wanted);
     if (state.statusRefreshTimer && typeof state.statusRefreshTimer.unref === 'function') {
         // Node 测试宿主：不让周期 timer 阻止测试进程退出（浏览器 timer 是数字）。
         state.statusRefreshTimer.unref();
@@ -1645,12 +1847,17 @@ function renderKeys() {
 
 async function refreshModels() {
     if (!els || state.modelsPending) return;
+    // 目录刷新期间连同下拉一起禁用「重新接入」：旧目录里的模型可能已不在新
+    // 目录内，而 /apply-model 不复核成员资格，按钮留着就能提交一个刚被移除的
+    // 模型。renderModels 在拿到结果后会按新目录重新决定可用态。
+    if (els.modelsReapply) els.modelsReapply.disabled = true;
     if (!L.isAuthorized(state.status)) {
         renderModels();
         return;
     }
     state.modelsPending = true;
     setQueryButtonsDisabled(false);
+    els.modelsSelect.disabled = true;
     els.modelsNote.textContent = '正在读取模型目录…';
     const generation = state.authGeneration;
     const result = await request('/models');
@@ -1690,65 +1897,85 @@ async function refreshModels() {
 
 function renderModels() {
     if (!els) return;
-    clear(els.modelsList);
+    const select = els.modelsSelect;
+    select.disabled = true;
+    if (els.modelsReapply) els.modelsReapply.disabled = true;
+    clear(select);
+
     if (!L.isAuthorized(state.status)) {
+        select.append(modelPlaceholder('登录后可用'));
         els.modelsNote.textContent = '登录后可用。';
+        els.modelsNote.className = 'ag-note';
         return;
     }
     if (state.modelsError) {
+        select.append(modelPlaceholder('模型目录不可用'));
         els.modelsNote.textContent = `模型目录不可用：${state.modelsError}`;
         els.modelsNote.className = 'ag-note ag-warn';
         return;
     }
     if (!state.models) {
+        select.append(modelPlaceholder('尚未加载模型目录'));
         els.modelsNote.textContent = '尚未加载模型目录。';
         els.modelsNote.className = 'ag-note';
         return;
     }
-    const notes = [`共 ${state.models.items.length} 条`];
+    const notes = [`共 ${state.models.items.length} 条`, '选择后弹出确认（不代表已连接）'];
     if (state.models.invalidCount > 0) notes.push(`忽略 ${state.models.invalidCount} 条无效条目`);
     if (state.models.truncated) notes.push(`仅显示前 ${L.MAX_CATALOG_ITEMS} 条`);
     els.modelsNote.textContent = notes.join(' · ');
     els.modelsNote.className = 'ag-note';
 
     if (state.models.items.length === 0) {
-        els.modelsList.append(h('p', 'ag-empty', '模型目录为空。'));
+        select.append(modelPlaceholder('模型目录为空'));
         return;
     }
 
     const settings = freshChatSettings();
     const currentModel = settings && typeof settings.custom_model === 'string' ? settings.custom_model : null;
+    let currentInCatalog = false;
     for (const item of state.models.items) {
         const selectable = L.isModelSelectable(item, true);
         const current = currentModel === item.name;
-        const row = h('div', `ag-model ${selectable ? 'ag-model-selectable' : 'ag-model-disabled'}${current ? ' ag-model-current' : ''}`);
-        const top = h('div', 'ag-model-top');
-        const name = h('span', 'ag-model-name');
-        name.textContent = item.name;
-        name.title = item.name;
-        top.append(name);
-        for (const face of item.protocol_faces) {
-            top.append(h('span', `ag-badge${face === 'chat' ? '' : ' ag-badge-dim'}`, face));
-        }
-        if (current) top.append(h('span', 'ag-badge', '当前模型'));
-        const reason = h('span', `ag-reason ${selectable ? 'ag-reason-ok' : ''}`.trim());
-        reason.textContent = selectable
-            ? (current ? '点击重新接入（不代表已连接）' : '点击选择（不代表已连接）')
-            : '未适配协议面（不含 chat），不可选择';
-        row.append(top, reason);
-        if (selectable) {
-            row.setAttribute('role', 'button');
-            row.setAttribute('tabindex', '0');
-            row.addEventListener('click', () => openModelDialog(item.name, row));
-            row.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    openModelDialog(item.name, row);
-                }
-            });
-        }
-        els.modelsList.append(row);
+        const label = current
+            ? `${item.name}（当前模型）`
+            : selectable ? item.name : `${item.name}（未适配协议面）`;
+        const option = h('option', '', label);
+        option.value = item.name;
+        option.disabled = !selectable;
+        if (current) currentInCatalog = true;
+        select.append(option);
     }
+    if (currentInCatalog) {
+        select.value = currentModel;
+        // 当前模型在目录里、且协议面可接入时启用「重新接入」，与下拉预选值
+        // 同步；不在目录或不可接入则保持禁用，避免点了没反应。
+        if (els.modelsReapply) {
+            const currentItem = state.models.items.find((entry) => entry.name === currentModel);
+            // 刷新在途时一律禁用：此刻的 items 是旧目录，旧目录里的模型可能已
+            // 被新目录移除，而 /apply-model 不复核成员资格。
+            els.modelsReapply.disabled = state.modelsPending
+                || !(currentItem && L.isModelSelectable(currentItem, true));
+        }
+    } else {
+        const placeholder = modelPlaceholder(
+            currentModel ? `当前：${currentModel}（不在目录中）` : '选择模型…',
+        );
+        select.insertBefore(placeholder, select.firstChild);
+        select.value = '';
+        if (els.modelsReapply) els.modelsReapply.disabled = true;
+    }
+    // 刷新在途时下拉也不得开放：它打开的是同一个不复核成员资格的
+    // /apply-model，能提交的正是旧目录里刚被移除的那个模型。只禁按钮不禁
+    // 下拉，等于把这道防线留在侧面。
+    select.disabled = state.modelsPending;
+}
+
+function modelPlaceholder(label) {
+    const option = h('option', '', label);
+    option.value = '';
+    option.disabled = true;
+    return option;
 }
 
 async function refreshBalance() {
@@ -1797,6 +2024,145 @@ async function refreshBalance() {
     renderBalance();
 }
 
+async function refreshAccountSummary() {
+    if (!els || state.summaryPending) return;
+    if (!L.isAuthorized(state.status)) {
+        renderAccountSummary();
+        return;
+    }
+    // 三路全等的其中两路：请求时必须已经有一个 /status 确认过的非空代际。
+    // 空代际＝还不知道这条绑定是谁的，此时取数只会拿到一份无法配对的数据。
+    const statusGeneration = state.summaryGeneration;
+    if (statusGeneration === '') {
+        renderAccountSummary();
+        return;
+    }
+    state.summaryPending = true;
+    setQueryButtonsDisabled(false);
+    const requestGeneration = statusGeneration;
+    const generation = state.authGeneration;
+    const result = await request('/account-summary');
+    // 世代守卫必须先于复位 pending：换号时旧请求若先清 pending，新绑定同时
+    // 发起的请求就失去了「已有在途」标记，手动刷新能再起一次，两次响应可能
+    // 乱序落地、旧数据覆盖新数据。
+    if (generation !== state.authGeneration) return;
+    state.summaryPending = false;
+    setQueryButtonsDisabled(!L.isAuthorized(state.status));
+
+    if (!result.ok) {
+        state.summary = null;
+        if (isLoginInvalidResult(result)) {
+            state.summaryError = '登录已失效';
+            renderAccountSummary();
+            reportLoginInvalid((message) => { els.summaryNote.textContent = message; });
+            return;
+        }
+        // 403/503 是契约里的两条降级臂，文案分开；其余折叠为通用不可用。
+        state.summaryError = describeSummaryError(result);
+        renderAccountSummary();
+        return;
+    }
+    if (!result.json) {
+        state.summary = null;
+        state.summaryError = '额度响应不是 JSON';
+        renderAccountSummary();
+        return;
+    }
+    const parsed = L.parseAccountSummaryEnvelope(result.json);
+    if (!parsed.ok) {
+        state.summary = null;
+        state.summaryError = `额度响应不符合契约（${parsed.reason}）`;
+        renderAccountSummary();
+        return;
+    }
+    // 三路全等：响应携带的代际 == 最近一次 /status 确认的 == 发起时记录的。
+    // 任一不等即丢弃——这是「同名账号重绑后旧余额挂在新绑定下」的唯一闸门。
+    if (!L.summaryGenerationMatches(parsed.value.generation, state.summaryGeneration, requestGeneration)) {
+        state.summary = null;
+        state.summaryError = null;
+        renderAccountSummary();
+        return;
+    }
+    state.summary = parsed.value;
+    state.summaryError = null;
+    renderAccountSummary();
+}
+
+// 摘要错误 → 用户可读文案。403 与 503 的 code 由服务端白名单透传，这里只做
+// 展示映射；未识别的错误一律给通用降级，不让调用方从文本里读出账号状态。
+function describeSummaryError(result) {
+    const code = result && result.json && result.json.error && result.json.error.code;
+    if (code === 'quota_relation_invalid') {
+        return '通行证账户关系不可用，请到门户确认账户绑定';
+    }
+    if (code === 'quota_unavailable') {
+        return '额度服务暂不可用，请到门户查看';
+    }
+    if (code === 'logout_in_flight') {
+        return '正在退出登录';
+    }
+    if (code === 'binding_changed') {
+        return '登录状态已变更，请稍后重试';
+    }
+    return describeError(result, '额度请求失败');
+}
+
+function renderAccountSummary() {
+    if (!els) return;
+    clear(els.summaryList);
+    const authorized = L.isAuthorized(state.status);
+    // 代际未知或未授权：整块隐藏。这是「不展示可能属于别人的数字」的硬线——
+    // 代际为空时宁可什么都不显示。
+    if (!authorized || state.summaryGeneration === '') {
+        els.summaryBlock.hidden = true;
+        return;
+    }
+    // 门户链接挂在这一块自己身上，不依赖余额面是否成功：摘要降级时恰恰最需要
+    // 一个「去门户看真数」的入口。
+    const portalLine = h('div', 'ag-kv');
+    portalLine.append(h('span', '', '权威数据'));
+    const portalLink = h('a', 'ag-note ag-connect-link', '打开门户账单页');
+    portalLink.href = L.PORTAL_BILLING_URL;
+    portalLink.target = '_blank';
+    portalLink.rel = 'noopener noreferrer';
+    portalLine.append(portalLink);
+    // 已授权且代际确认，但这一次取数失败：保留区块，展示降级文案（不画 0）。
+    if (state.summary === null) {
+        if (state.summaryError) {
+            els.summaryBlock.hidden = false;
+            els.summaryList.append(portalLine);
+            els.summaryNote.textContent = `余额暂不可用：${state.summaryError}。请到门户查看。`;
+        } else {
+            els.summaryBlock.hidden = true;
+        }
+        return;
+    }
+    els.summaryBlock.hidden = false;
+    const { rows } = L.accountSummaryRows(state.summary.summary);
+    for (const row of rows) {
+        const line = document.createElement('div');
+        line.className = 'ag-kv';
+        const label = document.createElement('span');
+        label.textContent = row.label;
+        const value = document.createElement('span');
+        value.textContent = row.value === null ? '未知' : row.value;
+        line.append(label, value);
+        els.summaryList.append(line);
+    }
+    els.summaryList.append(portalLine);
+    els.summaryNote.textContent = `观察时刻：${formatObservedAt(state.summary.summary.observed_at)} UTC`;
+}
+
+// 观察时刻：契约只给 observed_at 下限（≥1），没有上限。Date 的合法范围远小于
+// Number.MAX_SAFE_INTEGER，越界时 toISOString 会抛，这里降级成「未知」而不是
+// 让一次渲染把整个面板打挂。
+function formatObservedAt(seconds) {
+    if (!Number.isSafeInteger(seconds) || seconds < 1) return '未知';
+    const date = new Date(seconds * 1000);
+    if (Number.isNaN(date.getTime())) return '未知';
+    return date.toISOString().replace('T', ' ').slice(0, 19);
+}
+
 function renderBalance() {
     if (!els) return;
     clear(els.balanceList);
@@ -1837,6 +2203,17 @@ function renderBalance() {
         h('span', 'ag-balance-value', `${view.penalty.multiplier ?? '未知'}（毫率，仅展示）`),
     );
     els.balanceList.append(thresholdRow, multiplierRow);
+    // 通行证账权下门户是额度发放与剩余的权威展示面；插件只给固定域名入口，
+    // 登录在门户页面内完成，不携带任何插件凭据。
+    if (view.portalLink) {
+        const portalLine = h('div', 'ag-balance-row');
+        const link = h('a', 'ag-note ag-connect-link', '打开门户账单页');
+        link.href = view.portalLink;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        portalLine.append(h('span', 'ag-balance-label', '剩余与发放'), link);
+        els.balanceList.append(portalLine);
+    }
     const meta = [];
     if (view.quotaDate === null) meta.push('账日：未设置');
     else meta.push(`账日：${view.quotaDate}`);
@@ -3020,6 +3397,63 @@ function init() {
     if (typeof window.addEventListener === 'function') {
         window.addEventListener('pagehide', cleanupTimers);
         window.addEventListener('beforeunload', cleanupTimers);
+        // 后台标签的定时器会被浏览器节流（最长可到分钟级），而展开态的设计
+        // 前提是「≤1 个短周期内发现重绑」。切回前台时主动校验一次，把这段
+        // 被节流的窗口收窄到 0；已渲染的旧摘要不会一直挂到下一次定时请求。
+        // 外层扩展抽屉的开合只改 #rm_extensions_block 的 class，不触发内层
+        // inline-drawer-toggle，也不一定伴随窗口 focus（ST 自己的导航栏）。
+        // 不观察它，用户在「内层仍 up + 外层被关掉」后再从导航栏打开，周期表
+        // 会一直停在 60min，也拿不到一次新的摘要。
+        const outer = document.getElementById('rm_extensions_block');
+        if (outer && typeof MutationObserver === 'function') {
+            const observer = new MutationObserver(() => {
+                if (!els) return;
+                if (!els.drawerIcon.classList.contains('up')) return;
+                if (outer.classList.contains('closedDrawer')) {
+                    // 变不可见：立刻收周期，不必等下一次判定。
+                    ensureStatusRefresh(true);
+                    return;
+                }
+                // 变可见：重取一次并重新计周期。
+                void refreshStatus();
+                void refreshAccountSummary();
+                ensureStatusRefresh(true);
+            });
+            observer.observe(outer, { attributes: true, attributeFilter: ['class'] });
+        }
+        window.addEventListener('focus', () => {
+            if (!els) return;
+            // 可见性判定与周期表同源：内层 up 但外层抽屉关着时，用户看不到
+            // 面板，切回窗口没必要取数。
+            if (!els.drawerIcon.classList.contains('up')) return;
+            const outerPanel = document.getElementById('rm_extensions_block');
+            if (outerPanel && outerPanel.classList.contains('closedDrawer')) return;
+            // 先让 /status 确认代际，再取摘要：反过来会在「另一标签已退出」时
+            // 多发一条注定被拒的请求，还会把摘要的 409 落到日志里。
+            //
+            // 不能要求「序号只推进了一拍」：周期刷新一旦抢占本请求，本次回调
+            // 会让路，而周期刷新自己只更新状态、不补摘要——于是切回窗口后摘要
+            // 一直停在旧值。这里等**所有**后发请求落定，再按最终状态决定是否
+            // 取摘要；落定判据用序号是否还在变（refreshStatus 每轮只自增一次）。
+            // 先发起本次刷新，再等 statusInflight：直接等 refreshStatus() 的返回值
+            // 会在渲染阶段抛错时变成一条 rejected 链，回调根本进不来，还留下未处理
+            // 的拒绝；statusInflight 已归一为不拒绝（见 refreshStatus）。
+            void refreshStatus();
+            void statusInflight.then(async () => {
+                // 周期刷新可能抢占本次请求：被抢占的那次不更新 state.status，
+                // 所以不能只等自己这一发。等**最新那次**落定，再看最终状态。
+                // 用 promise 而非轮询——刷新每次都会替换 statusInflight。
+                let settled = statusInflight;
+                while (settled) {
+                    await settled;
+                    if (settled === statusInflight) break;
+                    settled = statusInflight;
+                }
+                if (!L.isAuthorized(state.status)) return;
+                void refreshAccountSummary();
+            });
+            ensureStatusRefresh(true);
+        });
     }
 }
 

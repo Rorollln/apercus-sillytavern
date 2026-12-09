@@ -39,6 +39,7 @@ const {
     serializeBindingRecord,
     parseBindingRecord,
     normalizeCustomKeys,
+    newAuthGeneration,
     isValidBindingKey,
     isValidUsername,
 } = require('./binding-store');
@@ -127,6 +128,46 @@ function createSecretBindingAdapter(options) {
         }
     }
 
+    // 惰性回填：给一条没有 auth_generation 的老信封铸一个。调用方必须在 root
+    // 锁内调用，并在锁内重读过记录、确认仍缺该字段（否则两个标签并发首次
+    // 走到这里会各铸一个，后写覆盖先写、先拿到的那个当场失效）。
+    // 只补这一个字段，其余键原样重序列化；凭据已被换掉则放弃（不覆盖新绑定）。
+    // 返回补上的代际；不需要补或写失败返回空串。
+    async function backfillAuthGeneration(directories, expectedLoginCredential) {
+        const Manager = await loadSecretManager();
+        if (!Manager || !validDirectories(directories)) return '';
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return '';
+            }
+            const current = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!current) return '';
+            // 凭据比对必须在「已有代际就直接返回」之前：否则并发重绑后，本请求
+            // 会拿到新绑定的代际并当作自己的，调用方再把这份代际与旧 username
+            // 一起报出去——两个标签各自持有一个真实代际，却指向不同的账号。
+            if (typeof expectedLoginCredential === 'string'
+                && current.loginCredential !== expectedLoginCredential) {
+                return '';
+            }
+            if (current.authGeneration !== '') return current.authGeneration;
+            const generation = newAuthGeneration();
+            const serialized = serializeBindingRecord({
+                loginCredential: current.loginCredential,
+                key: current.key,
+                username: current.username,
+                customKeys: current.customKeys,
+                authGeneration: generation,
+            });
+            if (!serialized) return '';
+            await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
+            return generation;
+        } catch {
+            return '';
+        }
+    }
+
     // 写记录（approved 领取后调用）：只写信封。api_key_custom 不在此写入——
     // 它只在 B3 模型接入确认路由（apply-model）里按用户确认写入。
     // I4 多账号：新 approved 覆盖活动信封前，先按旧信封 custom_keys ∪ 旧 key
@@ -192,11 +233,14 @@ function createSecretBindingAdapter(options) {
             const bounded = await boundCustomKeys(manager, envelopeKeys);
             // 淘汰清理失败且保留后装不下：拒绝写入并带 warn（旧信封原样保留）。
             if (!bounded.ok) return { ok: false, warn: bounded.warn };
+            // 重绑入口：铸新代际。UI 靠它区分「已完成的重绑」与「重绑前发出的
+            // 在途摘要请求」；同一绑定内的其他写入一律原样透传旧值。
             const serialized = serializeBindingRecord({
                 loginCredential: record.loginCredential,
                 key: record.key,
                 username: record.username,
                 customKeys: bounded.keys,
+                authGeneration: newAuthGeneration(),
             });
             if (!serialized) return false;
             await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
@@ -515,6 +559,9 @@ function createSecretBindingAdapter(options) {
                 key,
                 username,
                 customKeys: bounded,
+                // key 轮换不是重绑：代际必须原样保留，否则每次刷新都像换了账号，
+                // UI 会把已渲染的摘要误判为过期。
+                authGeneration: current.authGeneration,
             });
             if (!serialized) return { envelope: false, custom: false, conflict: false };
             await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
@@ -648,6 +695,8 @@ function createSecretBindingAdapter(options) {
                     key: bindingKey,
                     username: current.username,
                     customKeys: bounded.keys,
+                    // 接模型改的是 Custom 归属，不是身份：代际透传。
+                    authGeneration: current.authGeneration,
                 });
                 if (!serialized) {
                     return { ok: false, conflict: false, customWritten, envelopeWritten };
@@ -689,6 +738,8 @@ function createSecretBindingAdapter(options) {
                                 key: bindingKey,
                                 username: current.username,
                                 customKeys: originalCustomKeys,
+                                // 回滚只还原 Custom 归属，不动身份：代际透传。
+                                authGeneration: current.authGeneration,
                             });
                         } catch {
                             rollbackSerialized = null;
@@ -824,6 +875,7 @@ function createSecretBindingAdapter(options) {
         clearCustomSourceKey: clearCustomSourceKeyPublic,
         hasCustomSourceEntries,
         retryCustomSync,
+        backfillAuthGeneration,
     };
 }
 

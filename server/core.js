@@ -85,10 +85,30 @@ const MESSAGE_CUSTOM_WRITE_PARTIAL = '网关 key 的 Custom 源写入未完成�
 const MESSAGE_LOGOUT_LOCAL_CLEAR_FAILED = '退出登录时本地凭据清理失败；请重试，或到门户“退出所有酒馆插件”兜底。';
 const MESSAGE_HOST_NOT_ALLOWED = '请求 Host 不在允许列表。';
 const MESSAGE_BINDING_CONFLICT = '登录状态已变更，本次操作已取消，请重试。';
+// 账户摘要面的两条降级文案：403 是账号关系不可用（通行证没有该用户的绑定），
+// 503 是额度服务暂不可用。分开是给用户看的，不给调用方当账号状态预言机用。
+const MESSAGE_QUOTA_RELATION = '通行证账户关系不可用：请确认已在门户完成账户绑定，或联系管理员。';
+const MESSAGE_QUOTA_UNAVAILABLE = '额度服务暂不可用，请稍后重试或到门户查看。';
+// 摘要取回后绑定已变（重绑/清理/代际缺失）：不渲染他人数据，也不冒充登录失效。
+const MESSAGE_BINDING_CHANGED = '登录状态已变更，本次摘要结果已丢弃。';
+// logout 进行中：这不是登录失效（登录此刻仍然有效，只是正在退出），必须与
+// 401/登录失效区分——UI 见到「登录已失效」会走清理与重新拉取路径，恰好会
+// 在退出过程中再发起一批查询。
+const MESSAGE_LOGOUT_IN_FLIGHT = '正在退出登录，请稍候。';
 
 const CONNECT_INVALID_REASON = 'connect_request_invalid';
 const LOGIN_INVALID_REASON = 'login_invalidated';
+// 暂态：登录确认失效、但本地收尾（清信封 / 清 Custom）还没落定。它的语义与
+// login_invalidated 相反——**不是终态**：清理可能马上成功，之后这条绑定就
+// 彻底消失，不该按「已失效」去动用户的设置。给独立 reason 是为了让 UI 分清
+// 「已知坏了」与「正在收尾」：按 login_invalidated 回，UI 会立即强清用户自配
+// 的第三方 Custom URL/模型（不可逆的用户设置损失），也会过早放出退出重试。
+const LOGIN_INVALID_PENDING_REASON = 'login_invalid_pending';
 const AUTHORIZATION_WRITE_FAILED_REASON = 'authorization_write_failed';
+
+// 单次结算调用内最多接力几轮。每轮失败都会把延迟失效放回，读盘持续失败时
+// 若不封顶，两笔并发请求会互相接手对方的轮次，谁都返回不了。
+const SETTLE_MAX_ATTEMPTS = 4;
 
 // GET /status v3：state 四态（not_connected / pending / authorized / invalid）。
 // connected 恒 false（现有约定：插件从不代替酒馆报告连接）；st_connection 独立
@@ -120,9 +140,13 @@ function buildStatusBody(record, hasSession, invalid, invalidReason, loginLocalC
     let username = null;
     if (invalid) {
         state = 'invalid';
+        // 空 reason 一律按暂态回：这个函数的调用方只有 /status，而它传空
+        // reason 的唯一场景就是「已知失效、收尾未完成」。默认填成
+        // login_invalidated 会让一次正在成功收尾的 401 变成终态语义——UI 据
+        // 此强清用户自配的第三方 Custom URL/模型，损失不可逆。
         reason = typeof invalidReason === 'string' && invalidReason.length > 0
             ? invalidReason
-            : LOGIN_INVALID_REASON;
+            : LOGIN_INVALID_PENDING_REASON;
     } else if (record) {
         state = 'authorized';
         username = typeof record.username === 'string' && record.username.length > 0
@@ -159,6 +183,12 @@ function buildStatusBody(record, hasSession, invalid, invalidReason, loginLocalC
         body.custom_cleared = loginCustomCleared === true;
     }
     if (username !== null) body.username = username;
+    // 账号代际：只在 authorized 且已铸过时透出。空串不外发——UI 用「非空」
+    // 做渲染前提，发空串会让它以为拿到了一个可比对的值。
+    if (state === 'authorized' && record
+        && typeof record.authGeneration === 'string' && record.authGeneration !== '') {
+        body.auth_generation = record.authGeneration;
+    }
     return body;
 }
 
@@ -301,7 +331,9 @@ function normalizeBindingRecord(raw) {
     if (raw === null || raw === undefined) return null;
     if (typeof raw === 'string') {
         const key = normalizeBinding(raw);
-        return key ? { key, loginCredential: null, username: null, customKeys: [] } : null;
+        return key
+            ? { key, loginCredential: null, username: null, customKeys: [], authGeneration: '' }
+            : null;
     }
     if (isPlainObject(raw)) {
         const key = normalizeBinding(raw.key);
@@ -315,7 +347,12 @@ function normalizeBindingRecord(raw) {
             : null;
         const customKeys = normalizeCustomKeys(raw.customKeys);
         if (customKeys === null) return null;
-        return { key, loginCredential, username, customKeys };
+        // 代际原样透传（缺失 → 空串）。它是「这条记录是哪次重绑写下的」的
+        // 唯一标识，任何归一化层丢掉它，摘要面立刻退化成「总是判不出换代」。
+        const authGeneration = typeof raw.authGeneration === 'string'
+            ? raw.authGeneration
+            : '';
+        return { key, loginCredential, username, customKeys, authGeneration };
     }
     return null;
 }
@@ -819,6 +856,11 @@ function createCore(deps) {
     const readBindingState = deps && typeof deps.readBindingState === 'function'
         ? deps.readBindingState
         : null;
+    // 惰性回填：给没有 auth_generation 的老信封补一个。缺省（旧适配器/测试）
+    // 时摘要面按「代际为空不取数」处理，不阻塞其他面。
+    const backfillAuthGeneration = deps && typeof deps.backfillAuthGeneration === 'function'
+        ? deps.backfillAuthGeneration
+        : null;
     // W10：无信封时探测 Custom 命名空间是否仍有条目；缺省时 release 不能
     // 断言“已无归属”，按 read_failed 保守处理。
     const hasCustomSourceEntries = deps && typeof deps.hasCustomSourceEntries === 'function'
@@ -899,6 +941,39 @@ function createCore(deps) {
     // apply-model、clearBinding）都排队执行，避免并发交错产生半写状态。
     const rootLocks = new Map();
 
+    // 每 root 的「logout 进行中」计数。代际比对挡不住 logout 窗口：logout 一开始
+    // 就 bump epoch，之后新发起的请求取到的快照已是 e+1，持久代际没变、失效标记
+    // 还可能被成功路径清掉——同代际比对会放行。用计数而非布尔，是因为同一 root
+    // 允许并发两次 logout：若先完成的那次把布尔清掉，另一个仍在等远端撤销时
+    // 新摘要就会被放行。只减自己那一份。
+    const logoutInFlight = new Map();
+    // 连接在途时到达的「凭据失效」不能当场执行：重新授权期间网关在签发新
+    // 凭据的同一步就撤销旧凭据，那条 401 是预期内的。但也不能直接丢掉——若
+    // 这笔连接最终没换成绑定（用户取消、poll 404、写库耗尽），这条失效就是
+    // 真的，必须在连接收尾时补判。按 root 记一条待复核凭据。
+    const deferredInvalidation = new Map();
+    // 在途结算：同一 root 的并发调用共享它，见 settleDeferredInvalidation。
+    const deferredSettling = new Map();
+    // 在途的登录失效清理（每个 root 一条 promise）。logout 若在清理进行中开始，
+    // 它取锁后看到的会是已经清空的信封，判不出 Custom 归属，向 UI 报
+    // custom_cleared=false（UI 随即强清用户自配的第三方 URL/模型）。logout 先等
+    // 这条 promise 落定，再决定清理与归属。
+    const invalidationClearing = new Map();
+
+    function beginLogout(root) {
+        logoutInFlight.set(root, (logoutInFlight.get(root) || 0) + 1);
+    }
+
+    function endLogout(root) {
+        const next = (logoutInFlight.get(root) || 0) - 1;
+        if (next <= 0) logoutInFlight.delete(root);
+        else logoutInFlight.set(root, next);
+    }
+
+    function isLogoutInFlight(root) {
+        return (logoutInFlight.get(root) || 0) > 0;
+    }
+
     function epochFor(root) {
         return epochs.get(root) || 0;
     }
@@ -925,6 +1000,11 @@ function createCore(deps) {
         if (!session) return null;
         if (now() >= session.expiresAtMs) {
             connectSessions.delete(root);
+            // 会话自然过期也是一次「连接没收尾」，但那笔失败判定推迟到本次
+            // 调用者收尾时做（`/connect` 与 `/connect/status` 的 finally 都调
+            // settle）。**不能在这里同步结算**：过期清理往往正是被下一笔
+            // `POST /connect` 触发的，抢在它之前清信封会推进 epoch，让紧接着
+            // 的上游成功响应被判 409。
             return null;
         }
         return session;
@@ -973,14 +1053,45 @@ function createCore(deps) {
 
     // 绑定读取只接收本请求的 req.user.directories；读取失败/无值/形态不符
     // 一律按未连接拒绝（resolveBindingFor）或按未绑定展示（readBindingRecordFor）。
+    // 结算路径要区分「读盘失败」与「确实没有信封」，用 readBindingRecordDetailed。
     async function readBindingRecordFor(directories) {
+        const { record } = await readBindingRecordDetailed(directories);
+        return record;
+    }
+
+    // 区分两种「读不到」的读取：读盘失败时把已知失效的记录放回去是对的，把一条
+    // 已被 logout 清掉的记录放回去则会形成跨请求的反复重试。返回
+    // { readFailed:true } 或 { record }（record 为 null 表示确实没有信封）。
+    //
+    // 必须走 readBindingState 而不是 readBinding：生产适配器把读取异常吞成
+    // null（fail-closed），于是「读盘失败」与「确实没信封」在它那里长得一模
+    // 一样。readBindingState 用 status 四态（ok/empty/invalid/error）把两者
+    // 分开。没有注入该适配器时退回 readBinding，并把异常视为读盘失败。
+    async function readBindingRecordDetailed(directories) {
+        if (readBindingState) {
+            let state = null;
+            try {
+                state = await readBindingState(directories);
+            } catch {
+                return { readFailed: true, record: null };
+            }
+            if (!state || typeof state !== 'object') return { readFailed: true, record: null };
+            if (state.status === 'ok') return { readFailed: false, record: normalizeBindingRecord(state.record) };
+            if (state.status === 'empty') return { readFailed: false, record: null };
+            // invalid（信封损坏）与 error（读盘失败）都不能让已知失效消失，但
+            // 「重试有没有意义」不同：error 是暂时的，放回记录下次再判；invalid
+            // 是持久状态，放回只会让之后每次收尾都重试一条永远判不出来的记录。
+            // 所以 invalid 按「读到了、但没有可用绑定」处理——不放回。
+            if (state.status === 'invalid') return { readFailed: false, record: null };
+            return { readFailed: true, record: null };
+        }
         let raw = null;
         try {
             raw = await readBinding(directories);
         } catch {
-            return null;
+            return { readFailed: true, record: null };
         }
-        return normalizeBindingRecord(raw);
+        return { readFailed: false, record: normalizeBindingRecord(raw) };
     }
 
     // G4：login_invalidated 是强制拒绝标记。标记存在时 /plan、/apply-model 与
@@ -1011,43 +1122,187 @@ function createCore(deps) {
     async function invalidateLogin(directories, credential) {
         const root = directories.root;
         const startEpoch = epochFor(root);
-        return withRootLock(root, async () => {
-            if (epochFor(root) !== startEpoch) return false;
-            const current = await readBindingRecordFor(directories);
-            if (!current || typeof current.loginCredential !== 'string'
-                || current.loginCredential !== credential) {
-                return false;
+        return withRootLock(root, () => invalidateLoginLocked(directories, credential, startEpoch));
+    }
+
+    // 连接流程收尾时消费「被延迟的失效」：只有这笔连接没能换成绑定时才补判。
+    // 成功换绑的路径已在 writeApprovedFor 里 delete 掉这条记录，所以走到这里
+    // 还留着的，要么是失败收尾、要么是根本没走到写库。补判必须在锁内、并且
+    // 重读当前信封确认凭据仍是当时那条（期间可能已有别的登录）。
+    // 并发结算共用同一份 promise：第一笔取出记录后要等 root 锁与清理，此间
+    // 第二笔 /connect 若只查「有没有待结算记录」就会以为无事可做，跳过等待、
+    // 采到旧 epoch 再发上游请求——它根本不取这把锁，所以锁的串行化保护不到它。
+    // 共用 promise 让后来的调用真的等到结算结束再采样。
+    // 返回值只表达一件事：**本次之后这个 root 是否仍有一条未兑现的延迟失效**。
+    // 调用方据此决定能不能用信封报 authorized——结算没能落地时，信封还是
+    // 旧的，报 authorized 会让已打开的面板继续显示已授权。
+    // attempt 限制单个调用内的接力轮数。每轮失败都会把记录放回，若读盘持续
+    // 失败，等待者醒来又会接手下一轮：不设上限时，两笔请求会在彼此之间无限
+    // 转手，谁都返回不了。到上限就如实回答「仍未兑现」，把重试留给下一次
+    // 触发（每条失败路径本身都会重新登记记录）。
+    async function settleDeferredInvalidation(directories, attempt = 0) {
+        const root = directories.root;
+        // 先看在途结算，再看有没有记录：记录在进锁前就被删掉，只按 has() 判断
+        // 看不见并发。
+        const pending = deferredSettling.get(root);
+        if (pending) {
+            await pending;
+            // 等完还要再看两样：
+            //  1. 新登记的记录——等待期间 401 入口可能又 set 了一条（它们看不
+            //     到这次结算），只返回 has() 会把「刚登记、尚未处置」误报成已
+            //     兑现，调用方随即用旧信封报 authorized。
+            //  2. 另一个等待者已经启动的第二轮——它同步删掉了记录（has() 为
+            //     false），若只看 has() 就会以为无事可做，采旧 epoch 发上游，
+            //     第二轮清理 bump 之后那笔合法响应当场被判 409。
+            if (deferredInvalidation.has(root) || deferredSettling.has(root)) {
+                if (attempt >= SETTLE_MAX_ATTEMPTS) return true;
+                return settleDeferredInvalidation(directories, attempt + 1);
             }
-            // 读取期间 logout 可能已 bump 世代（logout 在取锁前同步 +1）。
-            if (epochFor(root) !== startEpoch) return false;
-            bumpEpoch(root);
-            let localCleared = false;
-            let customCleared = false;
-            if (clearBinding) {
-                try {
-                    // 已在锁内，直接调用（不可再次 withRootLock，否则自锁）。
-                    const cleared = normalizeClearResult(await clearBinding(directories));
-                    localCleared = cleared.envelope && cleared.custom;
-                    customCleared = cleared.custom && !cleared.customUncertain;
-                } catch {
-                    // best effort：清失败不改变对外语义；失效标记仍由下面设置，
-                    // 残留信封在 /status 中显示 invalid（fail-closed）。
+            return false;
+        }
+        if (!deferredInvalidation.has(root)) return false;
+        const credential = deferredInvalidation.get(root);
+        if (typeof credential !== 'string' || credential.length === 0) return false;
+        // 还有另一笔连接在途：让那笔收尾时再判，避免误伤。
+        if (connectSessionFor(root) !== null || connectStarting.has(root)) return true;
+        // logout 在飞：清理归 logout 自己。抢在前面清会让 logout 看到空信封、
+        // 判不出 Custom 归属，报 custom_cleared=false，UI 随即强清用户自配的
+        // 第三方 URL/模型。记录留着，让 logout 的成功路径或下一次调用处置。
+        if (isLogoutInFlight(root)) return true;
+        // 结算开始时的世代。下面复读若发现世代已变，说明别的路径（logout、
+        // 换绑、另一笔结算）已经处理过这个 root，这条记录不该再放回去。
+        const settleEpoch = epochFor(root);
+        deferredInvalidation.delete(root);
+        // 记录先删再清：清理失败（读盘暂时不可用等）时不能把它留着——留着会让
+        // 后续每次调用都重试一条已知失效，而 invalidateLoginLocked 在读取失败时
+        // 返回 false 且不设标记，等于既没清也没记。见下方失败恢复。
+        const run = (async () => {
+            // 进锁后再核一次 logout：排队期间 logout 可能已经开始，此时再清同样
+            // 会让它看到空信封。epoch 也在锁内取——这里没有「请求发起时刻」的
+            // 语义要保护，进锁前采样会因等锁期间的变化被判过期、让失效白丢。
+            const cleared = await withRootLock(root, () => {
+                if (isLogoutInFlight(root)) return false;
+                return invalidateLoginLocked(directories, credential, epochFor(root));
+            });
+            // 锁内复读失败：这条失效没被处理，但也不能就此丢掉。直接放回去，
+            // 不依赖下面的「再读一次判凭据」——那一次同样可能失败。
+            if (cleared === 'read_failed') {
+                if (!isLogoutInFlight(root) && !deferredInvalidation.has(root)) {
+                    deferredInvalidation.set(root, credential);
+                }
+                return;
+            }
+            // 没能清掉时决定是否把记录放回去。判据是「绑定里是否仍是这条凭据」，
+            // 但必须分清两种「读不到」：
+            //   - 读盘失败：状态未知，放回去让下一次收尾再判。否则这条已知失效
+            //     会凭空消失，/status 会一直把已撤销的凭据报成 authorized。
+            //   - 确实没有信封：这条记录已经被某条清空路径作废（logout 成功、
+            //     换绑），放回去只会让后续每次收尾都重试一条不该存在的记录。
+            if (cleared !== true) {
+                // logout 在飞时清理归它，不得把记录放回去。
+                if (isLogoutInFlight(root)) return;
+                const { readFailed, record: current } = await readBindingRecordDetailed(directories);
+                // 读盘是最后一次 await：这次等待里 logout 可能已经跑完并清掉了
+                // 信封（上面那次检查看不穿它）。这里只看 epoch：logout 的
+                // beginLogout 与 bumpEpoch 在同一个同步回合执行，所以「logout
+                // 在飞」必然蕴含「epoch 已变」，再查计数器是冗余的。摆脱这一点
+                // 需要对照两个状态的产生顺序，不能只读代码想象。
+                if (epochFor(root) !== settleEpoch) return;
+                if (readFailed) {
+                    if (!deferredInvalidation.has(root)) {
+                        deferredInvalidation.set(root, credential);
+                    }
+                    return;
+                }
+                if (current && current.loginCredential === credential
+                    && !deferredInvalidation.has(root)) {
+                    deferredInvalidation.set(root, credential);
                 }
             }
-            connectSessions.delete(root);
-            connectStarting.delete(root);
-            // 失效标记不随 15 分钟连接 TTL 消失：否则清理失败留下的残留信封会在
-            // TTL 后重新显示 authorized。新 approved 写入（F3/F4）才清除它。
-            markConnectInvalid(
-                root,
-                Number.POSITIVE_INFINITY,
-                LOGIN_INVALID_REASON,
-                localCleared,
-                customCleared,
-            );
-            loginProbeAt.delete(root);
-            return true;
-        });
+        })();
+        deferredSettling.set(root, run);
+        try {
+            await run;
+        } finally {
+            if (deferredSettling.get(root) === run) deferredSettling.delete(root);
+        }
+        // 与本次共用同一份 promise 的等待者，其 continuation 排在本次之后
+        // （标准 reaction FIFO）。它们醒来看到刚被放回的记录，会接手下一轮并
+        // 把 deferredSettling 重新填上。若在这里直接返回，调用方立刻采样
+        // epoch 去发上游请求，下一轮清理 bump 之后那笔合法响应被判 409——
+        // 发起者和等待者必须都确认「没有正在接手的结算」。
+        // 让一个 microtask 再判：接手者已排在我们前面启动完毕。只在这里等，
+        // 不在失败时自己重起新一轮——持续读盘失败会把记录每轮放回，自起重试
+        // 会变成单个请求里的无界循环（接力轮数由上面的 attempt 上限封顶）。
+        await Promise.resolve();
+        if (deferredSettling.has(root)) {
+            if (attempt >= SETTLE_MAX_ATTEMPTS) return true;
+            return settleDeferredInvalidation(directories, attempt + 1);
+        }
+        // 结算后仍留着记录＝这条失效没兑现（被在途连接挡住、logout 在飞、
+        // 读盘失败、或清理失败后放回），调用方不得据旧信封报 authorized。
+        return deferredInvalidation.has(root);
+    }
+
+    // 无锁清理体：调用方必须已持有该 root 的锁。withRootLock 不可重入，摘要
+    // 路径在锁内复核后要清登录失效时只能调这个——直接调 invalidateLogin 会在
+    // 自己持有的锁上永久排队。
+    async function invalidateLoginLocked(directories, credential, startEpoch) {
+        const root = directories.root;
+        if (epochFor(root) !== startEpoch) return false;
+        // 三态而不是「记录或 null」：读盘失败与「确实没有这条凭据」是两回事。
+        // 前者说明这次 401 无法判定，丢掉它会让读盘恢复后 /status 又把一条
+        // 刚刚收到 401 的绑定报成 authorized——用户看到「已授权」而凭据已废。
+        const { readFailed, record: current } = await readBindingRecordDetailed(directories);
+        if (readFailed) return 'read_failed';
+        if (!current || typeof current.loginCredential !== 'string'
+            || current.loginCredential !== credential) {
+            return false;
+        }
+        // 读取期间 logout 可能已 bump 世代（logout 在取锁前同步 +1）。
+        if (epochFor(root) !== startEpoch) return false;
+        bumpEpoch(root);
+        let localCleared = false;
+        let customCleared = false;
+        if (clearBinding) {
+            // 把「这次清理的结果」发布出去，而不只是「它结束了」：logout 若在
+            // 这段异步清理期间开始，光等它落定还不够——logout 随后会自己再清
+            // 一次已经空了的信封，照样判不出 Custom 归属，向 UI 报
+            // custom_cleared=false，UI 随即强清用户自配的第三方 URL/模型。
+            // 复用这次的结果才能如实回答。
+            let done;
+            const clearing = new Promise((resolve) => { done = resolve; });
+            invalidationClearing.set(root, clearing);
+            let outcome = null;
+            try {
+                // 已在锁内，直接调用（不可再次 withRootLock，否则自锁）。
+                outcome = normalizeClearResult(await clearBinding(directories));
+                localCleared = outcome.envelope && outcome.custom;
+                customCleared = outcome.custom && !outcome.customUncertain;
+            } catch {
+                // best effort：清失败不改变对外语义；失效标记仍由下面设置，
+                // 残留信封在 /status 中显示 invalid（fail-closed）。
+                outcome = null;
+            } finally {
+                done(outcome);
+                if (invalidationClearing.get(root) === clearing) {
+                    invalidationClearing.delete(root);
+                }
+            }
+        }
+        connectSessions.delete(root);
+        connectStarting.delete(root);
+        // 失效标记不随 15 分钟连接 TTL 消失：否则清理失败留下的残留信封会在
+        // TTL 后重新显示 authorized。新 approved 写入（F3/F4）才清除它。
+        markConnectInvalid(
+            root,
+            Number.POSITIVE_INFINITY,
+            LOGIN_INVALID_REASON,
+            localCleared,
+            customCleared,
+        );
+        loginProbeAt.delete(root);
+        return true;
     }
 
     // G9：刷新信封 + Custom 联动是适配器变更，必须串行；锁内重读当前信封，
@@ -1151,7 +1406,28 @@ function createCore(deps) {
             })
             .catch((error) => {
                 if (error && error.unauthorized === true) {
-                    return invalidateLogin(directories, record.loginCredential);
+                    // 与查询面 401 同一条纪律：连接在途时这条失效可能是「重新
+                    // 授权撤旧凭据」的预期结果，当场清理会把紧接着落地的 approved
+                    // 判成 epoch_changed 丢弃。登记为待复核，由连接收尾补判。
+                    const rootNow = directories.root;
+                    // 迟到的探活 401 不得覆盖当前凭据的有效记录：期间可能已经
+                    // 重绑过，这条 401 属于更早的绑定。
+                    if (epochFor(rootNow) !== probeEpoch) return undefined;
+                    if (connectSessionFor(rootNow) !== null || connectStarting.has(rootNow)) {
+                        deferredInvalidation.set(rootNow, record.loginCredential);
+                        return undefined;
+                    }
+                    return invalidateLogin(directories, record.loginCredential)
+                        .then((outcome) => {
+                            if (outcome === 'read_failed'
+                                && epochFor(rootNow) === probeEpoch
+                                && !deferredInvalidation.has(rootNow)) {
+                                // 复读暂时失败：这条失效不能丢，登记给下一次收尾
+                                // 重判。期间重绑过就作废（这条 401 属于旧绑定）。
+                                deferredInvalidation.set(rootNow, record.loginCredential);
+                            }
+                            return outcome;
+                        });
                 }
                 return undefined;
             })
@@ -1185,19 +1461,51 @@ function createCore(deps) {
         return async function queryHandler(req, res) {
             let directories = null;
             let credential = null;
+            // 取数前的世代：判定迟到的 401 是否仍属于本请求那条绑定用。
+            let requestEpoch = 0;
             try {
                 // F1：Host 闸先于身份与同源校验（所有路由一致）。
                 assertAllowedHost(req, allowedHosts);
                 const auth = await queryAuth(req);
                 directories = auth.directories;
                 credential = auth.credential;
+                requestEpoch = epochFor(directories.root);
                 takeQueryToken(directories.root, auth.credential);
                 const result = await load(auth.credential);
                 sendJson(res, 200, project(result));
             } catch (error) {
                 if (error && error.unauthorized === true && directories) {
                     // 只清与本次 401 凭据相同的当前信封；慢请求旧凭据不清新登录。
-                    await invalidateLogin(directories, credential);
+                    // 连接在途时延迟处置：那条 401 可能是重新授权撤旧凭据的预期
+                    // 结果，当场清理会作废紧接着落地的 approved。登记待复核，
+                    // 由连接收尾补判。
+                    // 登记前先核 epoch：迟到的旧 401 不得覆盖当前凭据的有效记录。
+                    const rootNow = directories.root;
+                    const nowEpoch = epochFor(rootNow);
+                    if (nowEpoch !== requestEpoch) {
+                        // 这条 401 属于已经不在的绑定（期间重绑/退出过）：既不清理
+                        // 也不报「登录已失效」——后者会让 UI 把 wasAuthorized 置假、
+                        // 随后又被 /status 的 authorized 翻回，触发整批查询重发。
+                        sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                        return;
+                    }
+                    if (connectSessionFor(rootNow) !== null || connectStarting.has(rootNow)) {
+                        deferredInvalidation.set(rootNow, credential);
+                        // 延迟期间也不报登录失效：清理还没发生，报失效会让 UI 立刻
+                        // 清掉当前绑定并重拉，而绑定可能马上就换成新的那一条。
+                        sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                        return;
+                    }
+                    const outcome = await invalidateLogin(directories, credential);
+                    if (outcome === 'read_failed') {
+                        // 锁内复读暂时失败：无法判定这条 401 是否仍属于当前绑定。
+                        // 丢掉它，读盘恢复后 /status 会把一条刚收到 401 的绑定报成
+                        // authorized。登记待结算让下一次收尾重判；本次仍按冲突回答
+                        // （此刻没能证明失效已落地，不该让 UI 去清当前绑定）。
+                        deferredInvalidation.set(rootNow, credential);
+                        sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                        return;
+                    }
                     sendError(res, loginInvalid());
                     return;
                 }
@@ -1219,40 +1527,288 @@ function createCore(deps) {
         (result) => projectCatalog(result),
     );
 
-    // GET /balance：查询面快照（含 BILL-08 两必填字段）；H/K 缺失/非法由
-    // gateway-client 的严格解析拒绝 → 502 invalid_response，绝不显示为零。
+    // GET /balance：查询面快照（含 BILL-08 两必填字段）；H/K 缺失/非字符串由
+    // gateway-client 拒绝 → 502 invalid_response；字符串形态但数值非法则原样
+    // 转发，由 UI 降级为“未知”。两者都不显示为零。
     const balanceHandler = makeQueryHandler(
         (credential) => gatewayClient.fetchBalance(credential),
         (result) => result,
     );
 
+    // GET /account-summary：十三键账户摘要 + 本次读取所用的代际。
+    //
+    // 这个处理器不能用 makeQueryHandler：它要保证「复核通过 → 发送响应」之间
+    // 没有缝（重绑/logout 不得插进这段），而 makeQueryHandler 的发送在锁外。
+    // 做法是网关 I/O 放锁外（慢、不该占锁），拿到结果后再取一次锁，在锁内
+    // 重读绑定、复核代际与 logout 标记，并在同一把锁内 sendJson。
+    //
+    // 代际复核挡的是「同名账号重绑」：UI 记的是发起时的代际，重绑会铸新值，
+    // 响应携带旧值即被丢弃。logout 标记挡的是另一个窗口——logout 一开始就
+    // bump epoch 并清盘，持久代际不变，只能靠标记。
+    //
+    // 403/503 按 (status, code) 二元组透传，其余折叠 502：403 是「账号关系
+    // 不可用」、503 是「额度服务暂不可用」，都该让 UI 显示各自的降级文案而不是
+    // 一条笼统的「上游不可用」。故意不区分更细的成因——分开即成账号状态预言机。
+    async function accountSummaryHandler(req, res) {
+        let directories = null;
+        let credential = null;
+        let requestRecord = null;
+        try {
+            assertAllowedHost(req, allowedHosts);
+            const auth = await queryAuth(req);
+            directories = auth.directories;
+            credential = auth.credential;
+            requestRecord = auth.record;
+            takeQueryToken(directories.root, auth.credential);
+        } catch (error) {
+            sendError(res, queryFailure(error));
+            return;
+        }
+
+        const root = directories.root;
+        // 前置快速拒绝：logout 已开始时连网关都不必问。取数后的锁内复核仍然
+        // 保留——那个窗口是「取数期间才开始 logout」，挡在发响应那一步。
+        if (isLogoutInFlight(root)) {
+            sendError(res, new GatewayError(409, 'logout_in_flight', MESSAGE_LOGOUT_IN_FLIGHT));
+            return;
+        }
+        // 请求侧快照：这份摘要是在「哪条绑定」下取得的。锁内复核要拿它与锁内
+        // 重读的记录比对——只比 loginCredential 不够，同一账号重绑不会换凭据。
+        const requestGeneration = requestRecord.authGeneration;
+        // 进锁前采样世代：锁内读盘有 await（生产是微任务级，注入式适配器可以是
+        // 真 I/O），这段时间里 logout 可能已经开始。锁内比对这个值就能发现。
+        // 401 臂也复用这个值——不得在那里重新采样（见下）。
+        const requestEpoch = epochFor(root);
+        // 网关 I/O 在锁外：远端 5 秒超时不该占住这个 root 的写锁。
+        let summary;
+        try {
+            summary = await gatewayClient.fetchAccountSummary(credential);
+        } catch (error) {
+            if (error && error.unauthorized === true) {
+                // 401 的副作用必须在锁内重新确认「这份 401 仍属于当前绑定，且
+                // 没有 logout 正在跑」。两处都要查：
+                //  1. isLogoutInFlight：logout 一开始就 bump 世代并同步打标。
+                //     取数期间开始的 logout 已经在自己那条路径上清理，这里再清
+                //     一次会撞上「信封已空、Custom 归属无法判断」的状态，让
+                //     logout 报 custom_cleared=false，UI 随即强删用户自己配的
+                //     Custom URL/模型——清理了不相干的东西。
+                //  2. epoch 必须在**进锁前**采样（用上面那个 requestEpoch）。
+                //     在这里或锁内现取 epochFor，等于拿 logout 已经 bump 过的
+                //     新世代去比，那次 bump 就白检了；而且 logout 本地清理失败
+                //     留下的残封信封凭据仍是 A，现取 epoch 会匹配上，把这条迟到
+                //     401 当成当前绑定的失效，连带摘掉用户刚新建的连接会话。
+                const handled = await withRootLock(root, async () => {
+                    if (isLogoutInFlight(root)) return false;
+                    // 有在途连接会话时不得当场清理：同账号重新授权期间，网关在
+                    // 签发新凭据的同一步就撤销了旧凭据，旧凭据的这条 401 是**预期
+                    // 内**的。清理会 bump 世代，把紧接着落地的 approved 判成
+                    // epoch_changed 丢弃——而网关侧新凭据已经发出、无法再来一次。
+                    //
+                    // 但也不能直接丢掉：若这笔连接最终没换成绑定（用户取消、
+                    // poll 404、写库耗尽），这条失效就是真的，用户会一直看到
+                    // 「已授权」而实际凭据已废。所以按 root 记一条待复核凭据，
+                    // 由连接收尾路径（成功换绑则不判、失败则补判）处置。
+                    // 登记前先核 epoch：迟到的旧 401 不得覆盖当前凭据的有效记录。
+                    // 单槽只有一条，A 的迟到 401 盖掉 B 的登记后，结算只比对 A，
+                    // 真正失效的 B 就永远不会被清。
+                    if (epochFor(root) !== requestEpoch) return false;
+                    if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+                        deferredInvalidation.set(root, credential);
+                        return false;
+                    }
+                    const outcome = await invalidateLoginLocked(directories, credential, requestEpoch);
+                    if (outcome === 'read_failed') {
+                        // 锁内复读暂时失败：无法判定这条 401 是否仍属于当前绑定。
+                        // 丢掉它，读盘恢复后 /status 会把一条刚收到 401 的绑定报成
+                        // authorized（用户看到「已授权」而凭据已废）。登记待结算，
+                        // 让下一次收尾在同一 epoch 内重判；仍按冲突回答——此刻
+                        // 没能证明失效已落地，不该让 UI 去清当前绑定。
+                        deferredInvalidation.set(root, credential);
+                        return false;
+                    }
+                    return outcome;
+                });
+                if (!handled) {
+                    // 不是这条绑定的失效（已重绑），或 logout 正在处理：不报
+                    // 「登录已失效」（那会让 UI 清掉当前有效绑定），报冲突。
+                    sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                    return;
+                }
+                sendError(res, loginInvalid());
+                return;
+            }
+            // 白名单是两对 (status, code)，不是两个集合的笛卡尔积：契约里
+            // 403 只配 quota_relation_invalid、503 只配 quota_unavailable。
+            // 若按「status ∈ {403,503} 且 code ∈ {两码}」放行，上游给
+            // 403/quota_unavailable 或 503/quota_relation_invalid 也会照原样透出，
+            // 于是网关的错误面被插件改写成了契约里不存在的组合。
+            if (error && ((error.upstreamStatus === 403 && error.upstreamCode === 'quota_relation_invalid')
+                || (error.upstreamStatus === 503 && error.upstreamCode === 'quota_unavailable'))) {
+                sendError(res, new GatewayError(
+                    error.upstreamStatus,
+                    error.upstreamCode,
+                    error.upstreamStatus === 403 ? MESSAGE_QUOTA_RELATION : MESSAGE_QUOTA_UNAVAILABLE,
+                ));
+                return;
+            }
+            sendError(res, queryFailure(error));
+            return;
+        }
+
+        // 复核 + 发送在同一把锁内完成。
+        await withRootLock(root, async () => {
+            if (isLogoutInFlight(root)) {
+                sendError(res, new GatewayError(409, 'logout_in_flight', MESSAGE_LOGOUT_IN_FLIGHT));
+                return;
+            }
+            // 进锁后先核世代：取数期间若有 logout/新登录推进过世代，本次结果
+            // 已不属于当前绑定。
+            if (epochFor(root) !== requestEpoch) {
+                sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                return;
+            }
+            // 取数期间可能刚发生一次登录失效清理（另一标签的 401 路径）：清理
+            // 失败会留下残封信封，此时信封本身看不出问题，只有失效标记知道。
+            const marker = connectInvalidFor(root);
+            if (marker !== null && marker.reason === LOGIN_INVALID_REASON) {
+                sendError(res, loginInvalid());
+                return;
+            }
+            let current = await readBindingRecordFor(directories);
+            // 老信封没有代际：在本锁内回填一次。适配器自己会重读并只在仍缺
+            // 该字段时才铸值，所以两个标签并发首次走到这里不会各铸一个。
+            if (current && current.loginCredential === credential && current.authGeneration === ''
+                && backfillAuthGeneration) {
+                const generation = await backfillAuthGeneration(directories, credential);
+                if (generation !== '') {
+                    // 回填写盘后重读整条记录，不把新代际贴到锁内读到的旧对象上。
+                    current = await readBindingRecordFor(directories);
+                }
+            }
+            // 三重复核：凭据没换、代际仍是请求发起时那一个、且确实已有代际。
+            // 只比凭据会漏掉「同账号重绑」——凭据不变但代际变了，那份摘要属于
+            // 上一次绑定。
+            //
+            // 请求侧代际为空＝老信封的首次取数（发起时还没有代际）。这一种放行，
+            // 条件是锁内已完成回填（下面 authGeneration === '' 会拦住回填失败），
+            // 且凭据未变。它不构成新洞：老信封本来就没有更旧的绑定可混淆。
+            const generationUnchanged = requestGeneration === ''
+                || current && current.authGeneration === requestGeneration;
+            if (!current || current.loginCredential !== credential
+                || current.authGeneration === ''
+                || !generationUnchanged) {
+                // 绑定已变（重绑/清理）、还没铸过代际（回填没成功），或摘要取自
+                // 另一次重绑：不拿旧数据充新绑定，也不发一份 UI 无法配对的结果。
+                sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                return;
+            }
+            // 读盘是最后一次 await；发响应前再核一次，闭合「读盘期间开始 logout」
+            // 这个窗口（设计稿 §5.4 要求查至发送前）。
+            if (isLogoutInFlight(root) || epochFor(root) !== requestEpoch) {
+                sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
+                return;
+            }
+            sendJson(res, 200, { generation: current.authGeneration, summary });
+        });
+    }
+
     async function statusHandler(req, res) {
+        let statusSettleDirectories = null;
         try {
             // F1：Host 闸先于身份。
             assertAllowedHost(req, allowedHosts);
             // spec B1：全部路由缺 req.user → 401（不再沿用旧 403）。
             const directories = planRequireDirectories(req);
             assertSameOriginForGet(req);
+            statusSettleDirectories = directories;
+            // 结算必须发生在读记录之前：connectSessionFor 会在下面顺手清掉过期
+            // 会话，若把结算留在 finally，本次响应就会用「还没清掉的信封」把
+            // 已知失效的绑定报成 authorized，已打开的面板要等到下一轮 /status
+            // 才纠正（收起态周期是一小时）。
+            // 结算一次，让「本次之前就登记」的失效落地。下面发响应前还会
+            // 再判一次——这个布尔值只是加速：中间每个 await 里都可能新登记
+            // 一条 401，拿它当整段请求的不变事实会漏掉后到的那条。
+            await settleDeferredInvalidation(directories);
             const record = await readBindingRecordFor(directories);
             const session = connectSessionFor(directories.root);
             const marker = connectInvalidFor(directories.root);
             // F4：只有登录失效标记才压过信封；连接请求失效只走 /connect/status。
             const loginInvalid = marker !== null && marker.reason === LOGIN_INVALID_REASON;
+            // 老信封没有代际：在锁内回填一次，让 UI 从这里就能拿到可配对的代际。
+            // 适配器在锁内重读、只在仍缺该字段时铸值（两个标签并发首次也只会
+            // 铸一个）；失败不阻塞 /status，只是本次不透出代际。
+            //
+            // 回填后必须**重读整条记录**，不能把新代际贴到锁外读到的旧对象上：
+            // 两者之间可能已经完成一次重绑（另一标签换号），拼出来的会是
+            // 「A 的 username + B 的代际」，而 UI 正是拿这对组合做展示判定的。
+            let statusRecord = record;
+            if (record && !loginInvalid && record.authGeneration === '' && backfillAuthGeneration) {
+                const root = directories.root;
+                await withRootLock(root, async () => {
+                    await backfillAuthGeneration(directories, record.loginCredential);
+                    // 无论回填成败都要重读：等锁期间那条绑定可能已被 logout
+                    // 清理掉（回填读到空信封、返回空串），此时 statusRecord 若
+                    // 仍是锁外读到的旧 A，响应就会把一条已经不存在的绑定报成
+                    // authorized。这条不依赖任何外部写入。
+                    statusRecord = await readBindingRecordFor(directories);
+                });
+            }
             // 只有实际报告 authorized 时才做机会式探活。
-            if (record && !loginInvalid) {
-                maybeProbeLogin(directories, record);
+            if (statusRecord && !loginInvalid) {
+                maybeProbeLogin(directories, statusRecord);
                 maybeRetryCustomSync(directories);
             }
+            // 发响应前再判一次：读记录、回填代际这些 await 里可能又登记了一条
+            // 失效（并发的查询面 401）。此时信封还是旧的，不能用它报 authorized。
+            // 判据必须包含「结算在途」与「失效标记」两样：待结算记录在进锁前
+            // 就被删掉了，所以正在清理时 has() 是 false；清理尚未走到 markConnectInvalid
+            // 之前，失效标记也还是空的。只看 has() 会让一次正在落地的失效在这段
+            // 窗口里被报成 authorized。
+            const stillMarker = connectInvalidFor(directories.root);
+            const stillLoginInvalid = stillMarker !== null
+                && stillMarker.reason === LOGIN_INVALID_REASON;
+            const stillPending = deferredInvalidation.has(directories.root)
+                || deferredSettling.has(directories.root)
+                // 直接 401 清理（没有在途连接，因此既无 deferred 记录也无
+                // 在途结算）也只挂在 invalidationClearing 上。漏掉它，清理
+                // 进行中的那笔 /status 就会用旧信封报 authorized。
+                || invalidationClearing.has(directories.root)
+                // F4：只有 login_invalidated 才压过信封；poll 404/取消这类连接
+                // 请求层面的失效只走 /connect/status。
+                || stillLoginInvalid;
+            // 三样都要用**重判后**的值：body 里的 invalid 态与该标记的两个清理
+            // 旗标必须来自同一次读取。若只把信封置 null、却把回填前的旧
+            // loginInvalid/marker 传下去，响应会变成 not_connected——UI 因此
+            // 停掉周期刷新，也不执行登录失效时的 Custom URL 清理。
+            // 结算在途但还没设标记、会话也已过期时，若只把 record 置 null，
+            // body 会落到 not_connected——UI 据此停掉周期刷新，也不再执行登录
+            // 失效时的 Custom URL 清理，用户就停在半截状态。这里按「已知失效、
+            // 尚未收尾」报 invalid，并用专门的暂态 reason：终态语义会让 UI
+            // 立刻强清用户自配的 Custom URL/模型，而这条绑定下一拍可能就被
+            // 正常清掉。清理旗标按当前已知值给出，暂态下通常还都是缺省。
+            const transientInvalid = stillPending && !stillLoginInvalid;
             sendJson(res, 200, buildStatusBody(
-                record,
+                stillPending ? null : statusRecord,
                 session !== null,
-                loginInvalid,
-                loginInvalid ? LOGIN_INVALID_REASON : null,
-                marker !== null && marker.localCleared === true,
-                marker !== null && marker.customCleared === true,
+                stillLoginInvalid || transientInvalid,
+                stillLoginInvalid ? LOGIN_INVALID_REASON : null,
+                stillMarker !== null && stillMarker.localCleared === true,
+                stillMarker !== null && stillMarker.customCleared === true,
             ));
         } catch (error) {
             sendError(res, error);
+        } finally {
+            // 普通 /status 也是「连接可能已经没人收尾」的观察点：用户点了授权就
+            // 关掉页面、从此不再打 /connect/status 时，会话过期由这里的
+            // connectSessionFor 惰性清理，但清理本身不结算——所以在这里补一次。
+            // 没有待结算记录时是空操作。
+            if (statusSettleDirectories !== null) {
+                try {
+                    await settleDeferredInvalidation(statusSettleDirectories);
+                } catch {
+                    // best effort：下次凭据校验仍会暴露失效。
+                }
+            }
         }
     }
 
@@ -1278,14 +1834,46 @@ function createCore(deps) {
     // 存活请求（同槽幂等）。响应仅 {status, authorize_url}——polling_secret /
     // request_ref 不出服务端。
     async function connectHandler(req, res) {
+        let settleDirectories = null;
+        // 在途发起标记的撤销入口。用 let 声明在 try 之外，让 catch 也能调用：
+        // 占位之前就失败（上游 start 抛错、取目录/同源失败）时标记还挂着，
+        // 不撤销会让后来的 401 一直以为有连接在途，无限推迟清理。
+        let releaseConnectStart = null;
         try {
             assertAllowedHost(req, allowedHosts);
             const directories = planRequireDirectories(req);
+            // 与 /connect/status 同一条纪律：严格同源校验通过之后才取得 finally
+            // 结算资格——被 403 挡下的请求不得产生密钥库写副作用。
             assertSameOrigin(req);
+            settleDirectories = directories;
             const root = directories.root;
+            // 先结算上一次未收尾的延迟失效，再取会话与采样 epoch：反过来的话，
+            // 下面 connectSessionFor 的过期清理会触发结算，bump 掉我们刚采到的
+            // startEpoch，把紧接着的上游成功响应误判成 409。没有待结算记录时
+            // 这里不产生任何动作（settle 内部直接返回）。
+            //
+            // 顺序很重要：**先复用既有会话，再判未兑现**。用户在授权页期间重复
+            // 点击「连接 Apercus」时，既有会话正是他要的那一个；此时若有条旧
+            // 绑定的失效被登记成待结算，它因「有连接在途」而无法兑现（返回
+            // true）。若先把 true 当致命错误，重复点击会得到 409 not_connected，
+            // 而实际上第一笔连接完好、页面也已打开——用户看到的是一个假的失败。
             const existing = connectSessionFor(root);
             if (existing) {
                 sendJson(res, 200, { status: 'pending', authorize_url: existing.authorizeUrl });
+                return;
+            }
+            // 入口结算没能兑现（读盘失败、被在途发起挡住、接力到上限）时不要
+            // 发起新连接：这条失效还在，此刻采到的 epoch 随时会被下一轮清理
+            // bump 掉，上游签发的凭据会被判 epoch_changed 丢弃。按「连接未
+            // 完成」失败，让用户在下一次点击时走干净的一轮。
+            if (deferredInvalidation.has(root) || deferredSettling.has(root)) {
+                const unsettled = await settleDeferredInvalidation(directories);
+                if (unsettled === true) throw notConnected();
+            }
+            // 结算期间可能已有别的请求写入会话（并发点击）：再复用一次。
+            const settledExisting = connectSessionFor(root);
+            if (settledExisting) {
+                sendJson(res, 200, { status: 'pending', authorize_url: settledExisting.authorizeUrl });
                 return;
             }
 
@@ -1293,52 +1881,99 @@ function createCore(deps) {
             // S3：记录发起时的世代；logout / 登录失效可能发生在 await 期间，
             // 返回后世代已变则丢弃本次 start 结果（不写会话、不报 pending）。
             const startEpoch = epochFor(root);
+            // start 与「占位」必须是**同一个在途操作**：上游 I/O 结束时不能就
+            // 撤掉 connectStarting——那会在「已拿到 authorize_url、会话还没进
+            // 锁」之间留一个空档。此空档里到达的 401 会认为没有在途连接，走
+            // 直接清理并排在占位之后：/connect 先回 200 pending，清理随后摘掉
+            // 刚放的会话，首次轮询就回 invalid。同一空档里第二笔 /connect 也
+            // 看不到在途操作，会重复发上游 start。
+            // 所以 promise 保留到占位落定（成功、复用或明确失败）才撤销；等待
+            // 者拿到的是真实 start 结果，不是占位信号。
             const inFlight = connectStarting.get(root);
+            let ownStart = null;
             if (inFlight) {
                 started = await inFlight;
             } else {
-                const pending = Promise.resolve().then(() => gatewayClient.startConnect());
-                connectStarting.set(root, pending);
+                ownStart = Promise.resolve().then(() => gatewayClient.startConnect());
+                connectStarting.set(root, ownStart);
                 try {
-                    started = await pending;
-                } finally {
-                    // 只删除自己放进去的 promise：logout + 新连接可能已换成新的一笔。
-                    if (connectStarting.get(root) === pending) {
-                        connectStarting.delete(root);
-                    }
+                    started = await ownStart;
+                } catch (error) {
+                    // 发起失败：没有占位可等，立刻撤销，别让后来者等一个死值。
+                    if (connectStarting.get(root) === ownStart) connectStarting.delete(root);
+                    throw error;
                 }
             }
-            if (epochFor(root) !== startEpoch) {
+            // 占位落定后由发起者撤销（只删自己放进去的：logout + 新连接可能
+            // 已换成新的一笔）。
+            const releaseStart = () => {
+                if (ownStart !== null && connectStarting.get(root) === ownStart) {
+                    connectStarting.delete(root);
+                }
+            };
+            releaseConnectStart = releaseStart;
+            // 会话占位必须与失效清理同锁串行：上游 I/O 留在锁外（不能把网络
+            // 往返塞进全局串行区），但「检查有没有失效 → 写会话」这一小段要
+            // 进锁。反例：摘要直接 401 已经 bump 世代、正卡在 clearBinding 里，
+            // 本请求采到的是 bump 后的 epoch、检查全过，于是 200 pending 且会
+            // 话落在 Map 上；清理随后恢复执行，在锁内无条件删掉刚返回成功的
+            // 那笔会话，下一次 /connect/status 不去网关就回 invalid。
+            // 直接进锁即可覆盖那一整段（清理的读、清、摘会话都在锁内）：只等
+            // invalidationClearing 不够，它要等清理复读完信封才发布，那之前
+            // 有窗口。logout 不需要单独判——它的 beginLogout 与 bumpEpoch 在同
+            // 一个同步回合，epoch 比对已经覆盖。
+            const placement = await withRootLock(root, () => {
+                if (epochFor(root) !== startEpoch) return { kind: 'epoch_changed' };
+                // 上游 start 期间新登记的延迟失效：它的结算会摘掉会话，放进去
+                // 只会被吞。按「连接未完成」失败，让用户下一次点击走干净一轮。
+                if (deferredInvalidation.has(root)) return { kind: 'invalid' };
+                const raced = connectSessionFor(root);
+                if (raced) return { kind: 'raced', session: raced };
+                const session = {
+                    pollingSecret: started.pollingSecret,
+                    requestRef: started.requestRef,
+                    authorizeUrl: started.authorizeUrl,
+                    expiresAtMs: now() + CONNECT_TTL_MS,
+                    lastPollAtMs: now(),
+                    pollAttempted: false,
+                    pollInFlight: false,
+                    approved: null,
+                    writeInFlight: false,
+                    writeFailures: 0,
+                    // H11：会话创建时的世代；approved 写库在锁内要求它与当前
+                    // epoch 一致，logout bump 后旧会话（即使仍在内存）不得落库。
+                    startEpoch,
+                };
+                connectSessions.set(root, session);
+                return { kind: 'placed', session };
+            });
+            // 占位已落定（无论哪种 kind）：现在才允许撤销在途标记，让后来的
+            // 401 与 /connect 看到真实状态。
+            releaseStart();
+            if (placement.kind === 'epoch_changed' || placement.kind === 'invalid') {
                 throw notConnected();
             }
-            // 并发双击时另一请求可能已写入会话：复用同一 authorize_url。
-            const raced = connectSessionFor(root);
-            if (raced) {
-                sendJson(res, 200, { status: 'pending', authorize_url: raced.authorizeUrl });
-                return;
-            }
-            const session = {
-                pollingSecret: started.pollingSecret,
-                requestRef: started.requestRef,
-                authorizeUrl: started.authorizeUrl,
-                expiresAtMs: now() + CONNECT_TTL_MS,
-                lastPollAtMs: now(),
-                pollAttempted: false,
-                pollInFlight: false,
-                approved: null,
-                writeInFlight: false,
-                writeFailures: 0,
-                // H11：会话创建时的世代；approved 写库在锁内要求它与当前
-                // epoch 一致，logout bump 后旧会话（即使仍在内存）不得落库。
-                startEpoch,
-            };
-            connectSessions.set(root, session);
             // F4：发起新连接不再清除失效标记（旧标记留到新 approved 写库成功
             // 或用户显式成功重连时才清；发起/丢弃不代表登录恢复）。
-            sendJson(res, 200, { status: 'pending', authorize_url: started.authorizeUrl });
+            // 并发双击时另一请求可能已写入会话：复用同一 authorize_url。
+            sendJson(res, 200, { status: 'pending', authorize_url: placement.session.authorizeUrl });
         } catch (error) {
+            // 走到这里可能是在占位之前就失败了（取目录、同源、上游 start）；
+            // 那时在途标记还挂着，必须撤销，否则后来的 401 会一直以为有连接。
+            if (typeof releaseConnectStart === 'function') releaseConnectStart();
             // 固定 upstream 错误形态与文案，不携带门户错误细节。
             sendError(res, error instanceof GatewayError ? error : upstreamUnavailable());
+        } finally {
+            // 发起失败（上游不可用、epoch 变化）：没有会话、UI 也不会启动
+            // /connect/status 轮询，延迟失效必须在这里补判，否则那条记录永远
+            // 不落地，/status 会一直把已撤销的凭据报成 authorized。
+            if (settleDirectories !== null) {
+                try {
+                    await settleDeferredInvalidation(settleDirectories);
+                } catch {
+                    // best effort：下次凭据校验仍会暴露失效。
+                }
+            }
         }
     }
 
@@ -1376,6 +2011,15 @@ function createCore(deps) {
             // G9：approved 写库与其他适配器变更串行；锁内复核 epoch，写后再读回
             // 信封核对 credential/key/username（落库内容必须就是本次取件）。
             lockedOutcome = await withRootLock(root, async () => {
+                // logout 在飞时一律不写：logout 已经 bump 过世代，此刻才开始
+                // 的连接会话带的是**新**世代，epoch 比对拦不住它；而 logout
+                // 随后会报告「已清」，用户以为退出成功，新绑定的凭据却仍可用。
+                //
+                // 必须与 epoch_changed 分开返回：那条路径会挂上永久的
+                // LOGIN_INVALID_REASON 标记，而这里的绑定并没有失效（只是
+                // logout 排在前面）。误挂标记会让紧接着的一次 /status 报
+                // invalid 且清理旗标为 false，UI 随即强清用户自配的 Custom URL。
+                if (isLogoutInFlight(root)) return 'logout_in_flight';
                 if (connectSessions.get(root) !== session
                     || epochFor(root) !== session.startEpoch
                     || epochFor(root) !== expectedEpoch) {
@@ -1411,6 +2055,13 @@ function createCore(deps) {
         }
         const stillCurrent = connectSessions.get(root) === session
             && epochFor(root) === session.startEpoch;
+        if (lockedOutcome === 'logout_in_flight') {
+            // 绑定没失效，只是 logout 抢先。丢弃本次取件、不落库，但绝不挂
+            // 失效标记：logout 自己会清，用户也不会被要求重配 Custom。
+            session.approved = null;
+            if (stillCurrent) connectSessions.delete(root);
+            return 'epoch_changed';
+        }
         if (lockedOutcome === 'epoch_changed' || lockedOutcome === 'conflict'
             || epochFor(root) !== expectedEpoch) {
             session.approved = null;
@@ -1425,6 +2076,8 @@ function createCore(deps) {
         if (lockedOutcome === 'written') {
             session.approved = null;
             session.writeFailures = 0;
+            // 换绑成功：待复核的失效属于旧凭据，作废。
+            deferredInvalidation.delete(root);
             // F3/F4：approved 写库成功是唯一清除连接失效标记的路径之一；
             // 同时 bump epoch，作废所有更早的在途刷新/接入结果。
             bumpEpoch(directories.root);
@@ -1448,12 +2101,21 @@ function createCore(deps) {
     // polling_secret / request_ref / login_credential / key。approved 先落密钥库
     // 再报 authorized；写失败保留 approved 取件在内存，下次查询重试写入（pending）。
     async function connectStatusHandler(req, res) {
+        let settleDirectories = null;
         try {
             assertAllowedHost(req, allowedHosts);
             const directories = planRequireDirectories(req);
             // H9：该路由触发上游轮询 + 可能写库，要求严格同源（见函数注释）。
+            // 严格同源校验**通过之后**才取得 finally 结算资格：被 403 挡下的请求
+            // 不得产生密钥库写副作用（结算会清信封）。
             assertConnectStatusOrigin(req);
+            settleDirectories = directories;
             const root = directories.root;
+            // 与 /status 同一条纪律：结算必须在取会话与读记录之前。connectSessionFor
+            // 会在下面顺手清掉过期会话，若把结算留在 finally，本次响应就会用还没
+            // 清掉的信封回 authorized——客户端会当成授权成功（UI 会重新显示退出
+            // 按钮并覆盖登录提示），而失败其实早已发生。
+            await settleDeferredInvalidation(directories);
             const handlerEpoch = epochFor(root);
             const session = connectSessionFor(root);
 
@@ -1462,7 +2124,14 @@ function createCore(deps) {
                 // F4：连接请求层面的失效标记（poll 404/取消/过期/授权写库重试
                 // 耗尽）只在本端点报 invalid；/status 只看 login_invalidated。
                 const connectInvalid = connectInvalidFor(root);
-                if (record && connectInvalid === null) {
+                // 读记录之后重判，判据与 /status 同源：这次 await 里可能新登记了
+                // 一条失效；而记录在进锁前就被删掉，结算在途时 has() 是 false；
+                // 清理走到 markConnectInvalid 之前标记也还是空的。三样都要看。
+                const invalidPending = deferredInvalidation.has(root)
+                    || deferredSettling.has(root)
+                    || invalidationClearing.has(root)
+                    || (connectInvalid !== null && connectInvalid.reason === LOGIN_INVALID_REASON);
+                if (record && connectInvalid === null && !invalidPending) {
                     const body = { status: 'authorized' };
                     if (record.username) body.username = record.username;
                     sendJson(res, 200, body);
@@ -1602,6 +2271,17 @@ function createCore(deps) {
             }
         } catch (error) {
             sendError(res, error instanceof GatewayError ? error : upstreamUnavailable());
+        } finally {
+            // 每次 status 收尾都尝试结算「被延迟的失效」：成功换绑的路径已删掉
+            // 那条记录（settle 内部空转），失败/取消/404 的路径则在这里补判。
+            // 结算自身失败不影响本次响应（已经发出去了）。
+            if (settleDirectories !== null) {
+                try {
+                    await settleDeferredInvalidation(settleDirectories);
+                } catch {
+                    // best effort：下次 status 或凭据校验仍会暴露失效。
+                }
+            }
         }
     }
 
@@ -1734,16 +2414,30 @@ function createCore(deps) {
     }
 
     async function logoutHandler(req, res) {
+        let logoutRoot = null;
         try {
             assertAllowedHost(req, allowedHosts);
             const directories = planRequireDirectories(req);
             assertSameOrigin(req);
             const root = directories.root;
+            // 标记与 bump 在同一同步回合设置：从这一刻起，摘要路径在锁内复核
+            // 就会看到「logout 进行中」。若只在 bump 之后某个 await 点设置，
+            // 中间能插进一次摘要并成功发送。
+            logoutRoot = root;
+            beginLogout(root);
             bumpEpoch(root);
             // H11：同步摘除该 root 的连接会话与在途 start；任何正在 poll 的
             // approved 结果都会因会话身份/世代不符被丢弃（不落库、不报授权）。
             connectSessions.delete(root);
             connectStarting.delete(root);
+            // 待复核的延迟失效同样作废：logout 已经把这条绑定的语义彻底改掉，
+            // 留着它会让后续某次 /connect/status 收尾拿旧凭据去清一次。
+            deferredInvalidation.delete(root);
+            // 在**第一处 await 之前**同步捕获「正在进行的那次失效清理」。
+            // 后面等远端撤销、读记录都会让出，那时 Map 里的条目可能已被
+            // 清理方自己删掉——等到那时再读就什么都看不到，于是对已空的信封
+            // 重清一次，把一次干净成功误报成 custom_cleared=false。
+            const inFlightClearing = invalidationClearing.get(root) || null;
             const record = await readBindingRecordFor(directories);
             let remoteRevoked = false;
             if (record && record.loginCredential) {
@@ -1757,11 +2451,54 @@ function createCore(deps) {
             let cleared = { envelope: false, custom: false };
             if (clearBinding) {
                 try {
-                    // G9：logout 清理与在手的 approved/refresh/apply 串行，避免
-                    // 清理期间又写入新记录。
-                    cleared = normalizeClearResult(
-                        await withRootLock(root, () => clearBinding(directories)),
-                    );
+                    // 若有条登录失效清理正在跑，先等它落定：它在锁内已经
+                    // bump 过世代并开始清信封，此刻直接取锁会看到一个空信封，
+                    // 判不出 Custom 归属，向 UI 报 custom_cleared=false ——
+                    // UI 随即强清用户自配的第三方 URL/模型，那是用户的设置。
+                    let inherited = null;
+                    if (inFlightClearing) {
+                        try {
+                            inherited = await inFlightClearing;
+                        } catch {
+                            // 清理自身的失败不影响 logout 继续。
+                        }
+                    }
+                    // 沿用的前提是「此刻仍然没有绑定」：清理结束到复用之间
+                    // 可能已有另一笔登录写入了新绑定（例如用户退出后又立刻
+                    // 授权）。沿用旧结论会报「已清」而新信封仍在，之后 /status
+                    // 继续把它报成 authorized，用户以为退出成功。
+                    let stillEmpty = false;
+                    if (inherited && inherited.envelope && inherited.custom
+                        && !inherited.customUncertain) {
+                        // 必须要求「真正读到空」：readBindingRecordDetailed 把
+                        // invalid（信封损坏）与 error（读盘失败）都折叠进
+                        // readFailed，用它判「空」会把一个坏信封当成没有绑定，
+                        // 于是复用一个已经不成立的结论。这里直接问状态四态。
+                        // 用局部 try/catch 包住 await：同步注入的适配器可能同步
+                        // 抛错，直接对返回值调 .catch 会跳过整段兜底清理。
+                        let state = null;
+                        if (readBindingState) {
+                            try {
+                                state = await readBindingState(directories);
+                            } catch {
+                                state = null;
+                            }
+                        }
+                        stillEmpty = state !== null && state !== undefined
+                            && state.status === 'empty';
+                    }
+                    if (stillEmpty) {
+                        // 那次清理已经把信封与 Custom 都清干净了、且此后没有
+                        // 新绑定：再清一次只会对着空信封判归属，得到
+                        // customUncertain，等于把一次成功误报成不确定。
+                        cleared = inherited;
+                    } else {
+                        // G9：logout 清理与在手的 approved/refresh/apply 串行，
+                        // 避免清理期间又写入新记录。
+                        cleared = normalizeClearResult(
+                            await withRootLock(root, () => clearBinding(directories)),
+                        );
+                    }
                 } catch {
                     cleared = { envelope: false, custom: false };
                 }
@@ -1802,6 +2539,10 @@ function createCore(deps) {
             });
         } catch (error) {
             sendError(res, error);
+        } finally {
+            // 只释放自己这一次：并发两次 logout 时，先完成的那次若清掉共享
+            // 布尔，另一个仍在等远端撤销时新摘要就会被放行。
+            if (logoutRoot !== null) endLogout(logoutRoot);
         }
     }
 
@@ -1953,7 +2694,16 @@ function createCore(deps) {
                     // 查询面 401 = 登录凭据失效，刷新 key 不会成功：清本地登录并
                     // 返回 409 引导重新连接（与数据面 key 401 的刷新路径区分）。
                     if (refreshError && refreshError.unauthorized === true) {
-                        await invalidateLogin(directories, binding.loginCredential);
+                        const outcome = await invalidateLogin(directories, binding.loginCredential);
+                        if (outcome === 'read_failed'
+                            && epochFor(directories.root) === planEpoch
+                            && !deferredInvalidation.has(directories.root)) {
+                            // 复读暂时失败：既没清也没记，这条失效会凭空消失，
+                            // 读盘恢复后 /status 又会把已废凭据报成 authorized。
+                            // 登记给下一次收尾重判。期间重绑过就作废（这条 401
+                            // 属于旧绑定），且不得覆盖当前凭据的有效记录。
+                            deferredInvalidation.set(directories.root, binding.loginCredential);
+                        }
                         throw loginInvalid();
                     }
                     throw error;
@@ -2042,6 +2792,7 @@ function createCore(deps) {
         keys: keysHandler,
         models: modelsHandler,
         balance: balanceHandler,
+        accountSummary: accountSummaryHandler,
         login: loginHandler,
         plan: planHandler,
         applyModel: applyModelHandler,
@@ -2059,6 +2810,7 @@ function createCore(deps) {
         router.get('/keys', handlers.keys);
         router.get('/models', handlers.models);
         router.get('/balance', handlers.balance);
+        router.get('/account-summary', handlers.accountSummary);
         router.post('/login', handlers.login);
         router.post('/plan', handlers.plan);
         router.post('/apply-model', handlers.applyModel);

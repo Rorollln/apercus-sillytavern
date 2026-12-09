@@ -39,6 +39,21 @@ function isValidUsername(value) {
 // 直接判坏（fail-closed，绝不把坏列表当归属依据）。
 const MAX_CUSTOM_KEYS = 8;
 
+// 账号代际：标识「这条绑定是哪一次重绑写下的」，只做等值比较、不承载语义。
+// 用随机串而非计数器——多标签/多进程并发写计数器会撞，随机串不会。
+// 老记录缺该字段是合法的（惰性回填补上），所以解析侧给空串而非拒绝。
+const MAX_AUTH_GENERATION = 64;
+
+function isValidAuthGeneration(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= MAX_AUTH_GENERATION
+        && !/[\r\n\x00-\x1f\x7f]/.test(value);
+}
+
+// 128 位熵的十六进制串。每次重绑生成一个新值；非重绑写入必须原样透传旧值。
+function newAuthGeneration() {
+    return require('node:crypto').randomBytes(16).toString('hex');
+}
+
 function normalizeCustomKeysForSerialize(value) {
     if (value === undefined || value === null) return [];
     if (!Array.isArray(value) || value.length > MAX_CUSTOM_KEYS) return null;
@@ -70,8 +85,8 @@ function normalizeCustomKeys(value) {
 }
 
 // 三字段均合法；可选 custom_keys 严格校验（string[]、去重、≤8、逐项合法）。
-// 输出键序固定 version/login_credential/key/username/custom_keys（列表为空时
-// 省略该字段，保持旧信封形状）。任何非法入参返回 null（不写入密钥库）。
+// 输出键序固定 version/login_credential/key/username/custom_keys/auth_generation
+// （空列表与空代际省略对应字段，保持旧信封形状）。任何非法入参返回 null。
 function serializeBindingRecord(record) {
     if (record === null || typeof record !== 'object' || Array.isArray(record)) {
         return null;
@@ -84,6 +99,13 @@ function serializeBindingRecord(record) {
     if (!isValidUsername(username)) return null;
     const customKeys = normalizeCustomKeysForSerialize(record.customKeys);
     if (customKeys === null) return null;
+    const authGeneration = record.authGeneration;
+    // 空串与缺失同义＝「这条记录还没有代际」（老信封升级中）。非空则必须合法；
+    // 拒绝它是为了不让手改坏的代际冒充「无代际」而静默降级。
+    const hasGeneration = authGeneration !== undefined && authGeneration !== null && authGeneration !== '';
+    if (hasGeneration && !isValidAuthGeneration(authGeneration)) {
+        return null;
+    }
     const payload = {
         version: 1,
         login_credential: loginCredential,
@@ -91,11 +113,16 @@ function serializeBindingRecord(record) {
         username,
     };
     if (customKeys.length > 0) payload.custom_keys = customKeys;
+    if (hasGeneration) payload.auth_generation = authGeneration;
     return JSON.stringify(payload);
 }
 
 // string → JSON.parse → plain object → version === 1（严格）→ 三字段合法
-// → 返回冻结 { loginCredential, key, username }；任何一步失败返回 null（fail-closed）。
+// → 返回冻结 { loginCredential, key, username, customKeys, authGeneration }；
+// 任何一步失败返回 null（fail-closed）。
+//
+// auth_generation 缺失 → 空串（老记录，合法）。存在但形状非法 → 整条判坏：
+// 一个被手改坏的代际不该被当成「无代际」，否则它会静默走老记录路径。
 function parseBindingRecord(value) {
     if (typeof value !== 'string' || value.length === 0) {
         return null;
@@ -115,11 +142,14 @@ function parseBindingRecord(value) {
     if (!isValidUsername(parsed.username)) return null;
     const customKeys = parseCustomKeys(parsed.custom_keys);
     if (customKeys === null) return null;
+    const rawGeneration = parsed.auth_generation;
+    if (rawGeneration !== undefined && !isValidAuthGeneration(rawGeneration)) return null;
     return Object.freeze({
         loginCredential: parsed.login_credential,
         key: parsed.key,
         username: parsed.username,
         customKeys: Object.freeze(customKeys),
+        authGeneration: rawGeneration === undefined ? '' : rawGeneration,
     });
 }
 
@@ -127,9 +157,12 @@ module.exports = {
     BINDING_NAMESPACE,
     CUSTOM_SOURCE_NAMESPACE,
     MAX_CUSTOM_KEYS,
+    MAX_AUTH_GENERATION,
     serializeBindingRecord,
     parseBindingRecord,
     normalizeCustomKeys,
+    newAuthGeneration,
+    isValidAuthGeneration,
     isValidBindingKey,
     isValidLoginCredential,
     isValidUsername,

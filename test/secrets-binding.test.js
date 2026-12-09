@@ -107,6 +107,28 @@ function envelope(key, username = 'alice', credential = 'cred', customKeys) {
     return JSON.stringify(payload);
 }
 
+// 信封现在多一个随机 auth_generation，断言不能整串比。剥掉该字段后逐字节
+// 比对，既保住「其余键序/形状一字不差」，又不把随机值写进期望。
+function withoutGeneration(serialized) {
+    if (serialized === undefined || serialized === null) return serialized;
+    let parsed;
+    try {
+        parsed = JSON.parse(serialized);
+    } catch {
+        return serialized;
+    }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return serialized;
+    delete parsed.auth_generation;
+    return JSON.stringify(parsed);
+}
+
+// 写入路径的代际断言：必须存在且形状合法（128 位 hex）。
+function assertHasGeneration(serialized) {
+    const parsed = JSON.parse(serialized);
+    assert.match(parsed.auth_generation, /^[0-9a-f]{32}$/);
+    return parsed.auth_generation;
+}
+
 function customList(...entries) {
     return entries.map((item) => ({
         id: item.id,
@@ -128,6 +150,8 @@ test('readBinding parses the enveloped record (old records default customKeys to
         key: 'key',
         username: 'alice',
         customKeys: [],
+        // 老信封没有 auth_generation：解析给空串（合法），不拒绝。
+        authGeneration: '',
     });
 
     store.apercus_gateway = envelope('key2', 'alice', 'cred', ['old-a', 'old-b']);
@@ -175,7 +199,7 @@ test('I4: writeBinding writes only the new envelope and clears old plugin Custom
     const ok = await adapter.writeBinding(DIRS, RECORD);
     assert.equal(ok, true);
     // 无历史归属：保持旧信封形状（不写空 custom_keys）。
-    assert.equal(store.apercus_gateway, JSON.stringify({
+    assert.equal(withoutGeneration(store.apercus_gateway), JSON.stringify({
         version: 1,
         login_credential: 'cred_abc123',
         key: 'agw_key_abc',
@@ -458,7 +482,7 @@ test('clearBinding cleans Custom first and keeps the envelope when Custom cleanu
     const result = await adapter.clearBinding(DIRS);
     assert.deepEqual(result, { envelope: false, custom: false });
     // custom 失败：信封仍在（供下次重试识别归属），没有先删信封。
-    assert.equal(store.apercus_gateway, envelope('old-key', 'alice', 'cred', ['old-key', 'old-other']));
+    assert.equal(withoutGeneration(store.apercus_gateway), envelope('old-key', 'alice', 'cred', ['old-key', 'old-other']));
     assert.equal(store.api_key_custom.length, 3);
     assert.equal(events.deletes.includes('apercus_gateway'), false);
 
@@ -509,7 +533,7 @@ test('H6: clearBinding refuses a corrupt/unreadable envelope without deleting or
     };
     const failing = makeAdapter(makeManager(readStore, { readError: true }).Manager);
     assert.deepEqual(await failing.clearBinding(DIRS), { envelope: false, custom: false });
-    assert.equal(readStore.apercus_gateway, envelope('plugin-key'));
+    assert.equal(withoutGeneration(readStore.apercus_gateway), envelope('plugin-key'));
     assert.deepEqual(readStore.api_key_custom.map((entry) => entry.value), ['plugin-key']);
 
     // 信封无插件 key 时 Custom 完全不动。
@@ -961,6 +985,8 @@ test('G8: readBindingState distinguishes empty, invalid, ok, and read errors', a
         key: 'key',
         username: 'alice',
         customKeys: [],
+        // 老信封没有 auth_generation：解析给空串，既不拒绝也不返回 null。
+        authGeneration: '',
     });
 
     store.apercus_gateway = '{bad';
@@ -969,4 +995,119 @@ test('G8: readBindingState distinguishes empty, invalid, ok, and read errors', a
     const failing = makeAdapter(makeManager(store, { readError: true }).Manager);
     assert.deepEqual(await failing.readBindingState(DIRS), { status: 'error' });
     assert.deepEqual(await adapter.readBindingState({ root: '' }), { status: 'error' });
+});
+
+// ---------- 绑定代际（v1.79）：写入透传与回填 ----------
+
+test('writeBinding mints a fresh generation on every rebind', async () => {
+    const store = {};
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_1', username: 'alice' });
+    const first = assertHasGeneration(store.apercus_gateway);
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_2', username: 'alice' });
+    const second = assertHasGeneration(store.apercus_gateway);
+    assert.notEqual(first, second, '每次重绑必须铸新代际');
+});
+
+test('non-rebind writes preserve the generation instead of silently dropping it', async () => {
+    // 设计稿点名的三个坑：refreshKey、apply-model 归属重写与其回滚。它们都是
+    // 「读记录→重建只带旧字段→重序列化」，漏透传就会把代际抹成空。
+    const store = {};
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_1', username: 'alice' });
+    const minted = assertHasGeneration(store.apercus_gateway);
+
+    // refreshKey：key 轮换不是重绑。
+    const refreshed = await adapter.refreshKey(
+        DIRS, 'agw_key_2', 'alice', { expectedLoginCredential: 'cred' },
+    );
+    assert.equal(refreshed.envelope, true);
+    assert.equal(assertHasGeneration(store.apercus_gateway), minted, 'refreshKey 必须透传代际');
+
+    // writeCustomSourceKey（apply-model）：改 Custom 归属不是重绑。
+    // 只有「该 key 尚未列入 custom_keys」才走重建分支；已列入时走幂等提前
+    // 返回，拿它测透传是空测（变异验证时确认过）。手工清空归属表来构造
+    // 这个状态——refreshKey 自己会保留归属，构造不出来。
+    const stripped = JSON.parse(store.apercus_gateway);
+    delete stripped.custom_keys;
+    store.apercus_gateway = JSON.stringify(stripped);
+    const applied = await adapter.writeCustomSourceKey(DIRS, 'agw_key_2', { expectedLoginCredential: 'cred' });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.envelopeWritten, true);
+    assert.equal(assertHasGeneration(store.apercus_gateway), minted, 'apply-model 必须透传代际');
+
+});
+
+test('the apply-model rollback write also preserves the generation', async () => {
+    // 回滚是第三条「重建信封」的路径：Custom 值写失败后，把归属表还原并重写。
+    // 只在 custom_keys 尚未列入时才走得到，且 Custom 源必须已有不同值。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1,
+            login_credential: 'cred',
+            key: 'agw_key_1',
+            username: 'alice',
+            auth_generation: 'a'.repeat(32),
+        }),
+        api_key_custom: customList({ id: 1, value: 'user-own', active: true }),
+    };
+    const { Manager } = makeManager(store, {
+        writeError: (name) => name === 'api_key_custom',
+    });
+    const adapter = makeAdapter(Manager);
+    const rolled = await adapter.writeCustomSourceKey(
+        DIRS, 'agw_key_1', { expectedLoginCredential: 'cred' },
+    );
+    assert.equal(rolled.ok, false);
+    assert.equal(
+        assertHasGeneration(store.apercus_gateway),
+        'a'.repeat(32),
+        '回滚写入必须透传代际',
+    );
+});
+
+test('a legacy binding gets one generation and the value survives a restart', async () => {
+    // 老信封（磁盘上没有 auth_generation）。
+    const store = { apercus_gateway: envelope('agw_key_1', 'alice', 'cred') };
+    const { Manager } = makeManager(store);
+    const first = makeAdapter(Manager);
+    const minted = await first.backfillAuthGeneration(DIRS, 'cred');
+    assert.match(minted, /^[0-9a-f]{32}$/);
+    assert.equal(assertHasGeneration(store.apercus_gateway), minted);
+
+    // 「重启」：新适配器实例、同一份磁盘状态。代际必须还在——内存 epoch 在这里
+    // 会归零，正是不能用它当信号的原因。
+    const second = makeAdapter(Manager);
+    const readBack = await second.readBinding(DIRS);
+    assert.equal(readBack.authGeneration, minted, '代际必须落盘，重启后仍可判出');
+    // 已经有代际就不再铸。
+    assert.equal(await second.backfillAuthGeneration(DIRS, 'cred'), minted);
+});
+
+test('backfill keeps whichever generation a concurrent rebind already wrote', async () => {
+    // 回填在两个标签并发首次请求时最容易铸重复：锁内重读必须看到对方已写入的值。
+    const store = { apercus_gateway: envelope('agw_key_1', 'alice', 'cred') };
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    const first = await adapter.backfillAuthGeneration(DIRS, 'cred');
+    // 另一个标签在回填后完成重绑（新 key、新代际）。
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_2', username: 'alice' });
+    const rebound = assertHasGeneration(store.apercus_gateway);
+    assert.notEqual(rebound, first);
+    // 迟到的回填不得覆盖新绑定的代际。
+    const late = await adapter.backfillAuthGeneration(DIRS, 'cred');
+    assert.equal(late, rebound, '回填必须采用锁内重读到的代际，不重铸');
+    assert.equal(assertHasGeneration(store.apercus_gateway), rebound);
+});
+
+test('backfill refuses when the credential was swapped away', async () => {
+    const store = { apercus_gateway: envelope('agw_key_1', 'alice', 'cred') };
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    // 期望的凭据与记录不符（重绑竞态）：放弃回填，不写。
+    const result = await adapter.backfillAuthGeneration(DIRS, 'cred_other');
+    assert.equal(result, '');
+    assert.equal(JSON.parse(store.apercus_gateway).auth_generation, undefined);
 });

@@ -343,3 +343,136 @@ test('fetchMeKey 401 is marked unauthorized for the plan refresh distinction', a
     const ok = makeClient(makeFetch(jsonResponse({ key: 'k', username: 'alice' })));
     assert.deepEqual(await ok.fetchMeKey('cred_abc'), { key: 'k', username: 'alice' });
 });
+
+// ── 账户摘要面（v1.79）：十三键严格解析 + (status, code) 二元组的原料 ──
+
+const SUMMARY_URL = 'https://gateway.apercus.ai/api/plugin/me/account-summary';
+
+function validSummary() {
+    return {
+        paid_balance: 0,
+        project_free_balance: 1000000,
+        reserved: 0,
+        debt: 0,
+        pending_topup: 0,
+        issuable: 1000000,
+        last_updated: 1764748800,
+        total_remaining: 9000000,
+        plan_total: null,
+        plan_weekly_used: null,
+        plan_weekly_remaining: null,
+        plan_expires_at: null,
+        observed_at: 1764748800,
+    };
+}
+
+test('fetchAccountSummary parses the thirteen keys and rejects shape drift', async () => {
+    const client = makeClient(makeFetch(jsonResponse(validSummary())));
+    const summary = await client.fetchAccountSummary('cred_abc');
+    assert.equal(summary.total_remaining, 9000000);
+    assert.equal(summary.observed_at, 1764748800);
+    assert.equal(summary.plan_total, null);
+    assert.equal(client.constructor.name, 'Object');
+
+    const bad = [
+        ['缺键', (s) => { delete s.total_remaining; }],
+        ['字符串金额（余额面编码，本面非法）', (s) => { s.paid_balance = '1.000000'; }],
+        ['负值', (s) => { s.debt = -1; }],
+        ['小数', (s) => { s.reserved = 1.5; }],
+        ['超 2^53-1', (s) => { s.issuable = Number.MAX_SAFE_INTEGER + 1; }],
+        ['observed_at 为 0', (s) => { s.observed_at = 0; }],
+        ['plan 三缺一', (s) => { s.plan_total = 100; }],
+        ['plan_expires_at 为 0', (s) => {
+            s.plan_total = 100; s.plan_weekly_used = 0;
+            s.plan_weekly_remaining = 100; s.plan_expires_at = 0;
+        }],
+    ];
+    for (const [name, mutate] of bad) {
+        const payload = validSummary();
+        mutate(payload);
+        const c = makeClient(makeFetch(jsonResponse(payload)));
+        await assert.rejects(c.fetchAccountSummary('cred_abc'), (error) => {
+            assert.equal(error.invalidShape, true, name);
+            return true;
+        });
+    }
+
+    // plan_* 整组非 null 是合法形态。
+    const withPlan = validSummary();
+    withPlan.plan_total = 5000000;
+    withPlan.plan_weekly_used = 1000000;
+    withPlan.plan_weekly_remaining = 4000000;
+    withPlan.plan_expires_at = 1767340800;
+    const okPlan = makeClient(makeFetch(jsonResponse(withPlan)));
+    assert.equal((await okPlan.fetchAccountSummary('cred_abc')).plan_total, 5000000);
+});
+
+test('fetchAccountSummary surfaces upstream status and error code for the whitelist', async () => {
+    for (const [status, code] of [[403, 'quota_relation_invalid'], [503, 'quota_unavailable']]) {
+        const client = makeClient(makeFetch(jsonResponse(
+            { error: { code, message: '思考中的上游文案不应外泄' } }, status,
+        )));
+        await assert.rejects(client.fetchAccountSummary('cred_abc'), (error) => {
+            assert.equal(error.code, 'plugin_summary_fetch_failed');
+            assert.equal(error.upstreamStatus, status);
+            assert.equal(error.upstreamCode, code);
+            // 上游 message 不进错误对象。
+            assert.equal(error.body, undefined);
+            assert.ok(!String(error.message).includes('上游文案'));
+            return true;
+        });
+    }
+
+    // 无码/坏码/超限：状态码仍在，码为空串——调用方据此折叠成 502。
+    for (const body of [streamOf('not json'), streamOf('{"error":"flat"}'), streamOf('{"error":{"code":"BAD CODE!"}}')]) {
+        const client = makeClient(makeFetch({ status: 403, body }));
+        await assert.rejects(client.fetchAccountSummary('cred_abc'), (error) => {
+            assert.equal(error.upstreamStatus, 403);
+            assert.equal(error.upstreamCode, '');
+            return true;
+        });
+    }
+
+    // 非 200 的体也走 512KB 上限：超限只算「没拿到码」，不读进内存。
+    let cancelled = false;
+    const chunk = new Uint8Array(100 * 1024);
+    const oversized = {
+        getReader() {
+            return {
+                read: async () => ({ done: false, value: chunk }),
+                cancel: async () => { cancelled = true; },
+            };
+        },
+    };
+    const client = makeClient(makeFetch({ status: 503, body: oversized }));
+    await assert.rejects(client.fetchAccountSummary('cred_abc'), (error) => {
+        assert.equal(error.upstreamStatus, 503);
+        assert.equal(error.upstreamCode, '');
+        return true;
+    });
+    assert.equal(cancelled, true);
+
+    // 401 仍是登录失效语义，不带上游码。
+    const unauth = makeClient(makeFetch({ status: 401, body: streamOf('{"error":{"code":"unauthorized"}}') }));
+    await assert.rejects(unauth.fetchAccountSummary('cred_abc'), (error) => {
+        assert.equal(error.unauthorized, true);
+        assert.equal(error.upstreamCode, '');
+        return true;
+    });
+});
+
+test('other query faces keep failing closed on non-200 without exposing the body', async () => {
+    // 改动 requestJson 不得改变既有查询面的语义：非 200 仍是固定错误，
+    // 只是内部多带了状态码字段；正文依旧不外泄。
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+        const client = makeClient(makeFetch(jsonResponse(
+            { error: { code: 'unauthorized', message: 'leak-me' } }, 500,
+        )));
+        await assert.rejects(client[method]('cred_abc'), (error) => {
+            assert.equal(error.unauthorized, false);
+            assert.equal(error.body, undefined);
+            assert.ok(!String(error.message).includes('leak-me'));
+            return true;
+        });
+    }
+});
