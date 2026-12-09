@@ -26,6 +26,8 @@ let planQueue = [];
 let applyCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
+// 宿主窗口的监听器：focus 回调需要能被测试主动触发（真实浏览器由用户切窗触发）。
+let windowListeners = { focus: [] };
 let saveCount = 0;
 let saveEvents = [];
 let saveFail = false;
@@ -33,6 +35,7 @@ let statusCalls = 0;
 let keysCalls = 0;
 let modelsCalls = 0;
 let balanceCalls = 0;
+let summaryCalls = 0;
 let connectStatusCalls = 0;
 let connectStatusQueue = [];
 let fetchEvents = [];
@@ -136,6 +139,7 @@ function installDom() {
 }
 
 function installWindow() {
+    windowListeners = { focus: [] };
     toastr = {
         info(message, title, options) { toastr.messages.push({ kind: 'info', message, title, options }); },
         success(message, title, options) { toastr.messages.push({ kind: 'success', message, title, options }); },
@@ -152,7 +156,9 @@ function installWindow() {
             return id;
         },
         clearInterval: globalThis.clearInterval,
-        addEventListener() {},
+        addEventListener(type, handler) {
+            if (type === 'focus' && typeof handler === 'function') windowListeners.focus.push(handler);
+        },
         open(url) {
             openCalls.push(url);
             return {
@@ -184,8 +190,36 @@ function statusPayload() {
         protocols: { chat: false, anthropic: false, responses: false },
         state: 'authorized',
         username: 'alice',
+        // 账号代际：默认给一个非空值，让摘要路径可走通；需要测「无代际」的用例
+        // 自己覆盖 status fixture。
+        auth_generation: TEST_GENERATION_A,
         connect_pending: false,
         st_connection: { state: 'unknown' },
+    };
+}
+
+// 摘要面的两个代际常量：A 是默认绑定，B 模拟「另一个标签用同名账号重绑」。
+const TEST_GENERATION_A = 'a'.repeat(32);
+const TEST_GENERATION_B = 'b'.repeat(32);
+
+function summaryPayload(generation) {
+    return {
+        generation: generation || TEST_GENERATION_A,
+        summary: {
+            paid_balance: 0,
+            project_free_balance: 1000000,
+            reserved: 0,
+            debt: 0,
+            pending_topup: 0,
+            issuable: 1000000,
+            last_updated: 1764748800,
+            total_remaining: 9000000,
+            plan_total: null,
+            plan_weekly_used: null,
+            plan_weekly_remaining: null,
+            plan_expires_at: null,
+            observed_at: 1764748800,
+        },
     };
 }
 
@@ -215,6 +249,8 @@ function defaultQueryFixtures() {
             penalty_input_threshold: '1000',
             penalty_multiplier: '1000',
         },
+        summary: summaryPayload(),
+        summaryStatus: 200,
         apply: { status: 'applied', model: 'model-a' },
         applyStatus: 200,
         logout: { status: 'logged_out', remote_revoked: true, local_cleared: true },
@@ -233,6 +269,13 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/status`) {
         statusCalls += 1;
         fetchEvents.push('/status');
+        if (queryFixtures.statusDeferred) {
+            const deferred = queryFixtures.statusDeferred.shift();
+            if (deferred) {
+                await deferred.promise;
+                return jsonResponse(200, deferred.value || queryFixtures.status || statusPayload());
+            }
+        }
         return jsonResponse(200, queryFixtures.status || statusPayload());
     }
     if (target === `${ROUTE}/connect`) {
@@ -263,6 +306,13 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/models`) {
         modelsCalls += 1;
         fetchEvents.push('/models');
+        if (queryFixtures.modelsDeferred) {
+            const deferred = queryFixtures.modelsDeferred.shift();
+            if (deferred) {
+                await deferred.promise;
+                return jsonResponse(200, deferred.value);
+            }
+        }
         return jsonResponse(200, queryFixtures.models);
     }
     if (target === `${ROUTE}/balance`) {
@@ -272,6 +322,21 @@ async function fetchImpl(url, options) {
             return jsonError(queryFixtures.balanceError.status || 502, queryFixtures.balanceError.code || 'upstream_unavailable', queryFixtures.balanceError.message || '额度失败');
         }
         return jsonResponse(200, queryFixtures.balance);
+    }
+    if (target === `${ROUTE}/account-summary`) {
+        summaryCalls += 1;
+        fetchEvents.push('/account-summary');
+        if (queryFixtures.summaryDeferred) await queryFixtures.summaryDeferred;
+        if (queryFixtures.summaryGateQueue && queryFixtures.summaryGateQueue.length > 0) {
+            await queryFixtures.summaryGateQueue.shift().promise;
+        }
+        const status = queryFixtures.summaryStatus === undefined ? 200 : queryFixtures.summaryStatus;
+        if (status !== 200) {
+            return jsonResponse(status, queryFixtures.summary || {
+                error: { code: 'quota_unavailable', message: '额度服务暂不可用' },
+            });
+        }
+        return jsonResponse(200, queryFixtures.summary || summaryPayload());
     }
     if (target === `${ROUTE}/apply-model`) {
         orderLog.push('/apply-model');
@@ -399,6 +464,8 @@ async function loadUiModule() {
         + 'generateSections, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
         + 'refreshKeys, refreshModels, refreshBalance, renderKeys, renderModels, renderBalance, '
+        + 'refreshAccountSummary, renderAccountSummary, describeSummaryError, '
+        + 'statusRefreshIntervalMs, ensureStatusRefresh, '
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
@@ -444,6 +511,7 @@ function resetAll() {
     keysCalls = 0;
     modelsCalls = 0;
     balanceCalls = 0;
+    summaryCalls = 0;
     connectStatusCalls = 0;
     connectStatusQueue = [];
     fetchEvents = [];
@@ -999,11 +1067,25 @@ function findByText(root, text) {
     return null;
 }
 
-function modelRow(name) {
-    for (const row of mod.els.modelsList.children) {
-        if (textOf(row).includes(name)) return row;
-    }
-    return null;
+function modelOption(name, ui = mod) {
+    return ui.els.modelsSelect.children.find((option) => option.value === name) || null;
+}
+
+function chooseModel(name, ui = mod) {
+    const select = ui.els.modelsSelect;
+    const option = modelOption(name, ui);
+    assert.ok(option, `model option ${name}`);
+    select.value = name;
+    for (const handler of select.listeners.change || []) handler({ target: select });
+}
+
+// 旧版渲染成「每行可点」的按钮列表，测试里用 `modelRow(name).click()` 选模型。
+// 现在改成预选 <select> + change 监听，语义仍是「选中这个模型并弹出确认」。
+// 保留这个名字作为适配层，让既有用例继续表达同一个操作。
+function modelRow(name, ui = mod) {
+    return {
+        click() { chooseModel(name, ui); },
+    };
 }
 
 test('key list renders name/masked/status and fails closed instead of echoing a plaintext key', async () => {
@@ -1042,12 +1124,13 @@ test('model confirm dialog: cancel writes nothing, confirm calls apply-model the
     await mod.refreshModels();
     await settle();
 
-    const row = modelRow('model-a');
-    assert.ok(row);
-    assert.equal(row.getAttribute('role'), 'button');
+    const option = modelOption('model-a');
+    assert.ok(option);
+    assert.equal(option.disabled, false);
+    assert.equal(mod.els.modelsSelect.disabled, false);
     const beforeSave = saveCount;
 
-    row.click();
+    chooseModel('model-a');
     assert.equal(mod.modelDialog.open, true);
     assert.ok(mod.modelDialogLine.textContent.includes('model-a'));
     assert.ok(mod.modelDialogSourceLine.textContent.includes('将切换对话补全源为 Custom'));
@@ -1059,7 +1142,7 @@ test('model confirm dialog: cancel writes nothing, confirm calls apply-model the
     assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
     assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'openai');
 
-    row.click();
+    chooseModel('model-a');
     mod.modelDialogConfirm.click();
     await settle();
 
@@ -1078,8 +1161,7 @@ test('already-custom source never asks to switch and never rewrites the source',
     await mod.refreshModels();
     await settle();
 
-    const row = modelRow('model-a');
-    row.click();
+    chooseModel('model-a');
     assert.ok(mod.modelDialogSourceLine.textContent.includes('已是 Custom'));
     assert.equal(mod.modelDialogSourceLine.textContent.includes('将切换'), false);
     mod.modelDialogConfirm.click();
@@ -1113,7 +1195,7 @@ test('confirm switches the source through the ST native entry when jQuery is ava
     try {
         await mod.refreshModels();
         await settle();
-        modelRow('model-a').click();
+        chooseModel('model-a');
         mod.modelDialogConfirm.click();
         await settle();
     } finally {
@@ -1141,16 +1223,16 @@ test('confirm switches the source through the ST native entry when jQuery is ava
     assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'openai');
 });
 
-test('non-chat model rows stay disabled and cannot open the confirm dialog', async () => {
+test('non-chat model options stay disabled and cannot open the confirm dialog', async () => {
     resetAll();
     await mod.refreshModels();
     await settle();
-    const row = modelRow('model-b');
-    assert.ok(row);
-    assert.equal(row.getAttribute('role'), null);
-    assert.ok(textOf(row).includes('未适配协议面'));
-    assert.equal(textOf(row).includes('可连接'), false);
-    row.click();
+    const option = modelOption('model-b');
+    assert.ok(option);
+    assert.equal(option.disabled, true);
+    assert.ok(textOf(option).includes('未适配协议面'));
+    assert.equal(textOf(option).includes('可连接'), false);
+    chooseModel('model-b');
     assert.equal(mod.modelDialog.open, false);
     assert.equal(applyCalls.length, 0);
 });
@@ -1164,7 +1246,7 @@ test('apply-model failure rolls custom_url/custom_model back and keeps the sourc
     queryFixtures.apply = { error: { code: 'custom_source_write_failed', message: '写失败' } };
     await mod.refreshModels();
     await settle();
-    modelRow('model-a').click();
+    chooseModel('model-a');
     mod.modelDialogConfirm.click();
     await settle();
 
@@ -1216,6 +1298,26 @@ test('balance shows H/K rows, unknown values, and a non-zero-free failure note',
     assert.ok(mod.els.balanceNote.textContent.startsWith('暂时无法获取额度'));
     assert.equal(textOf(mod.els.balanceList).includes('0.000000'), false);
     assert.equal(mod.state.status.value.state, 'authorized');
+});
+
+test('stale balance renders the live quota tier plus a fixed portal link', async () => {
+    resetAll();
+    queryFixtures.balance = { ...defaultQueryFixtures().balance, wallet_stale: true };
+    await mod.refreshBalance();
+    await settle();
+    const rows = mod.els.balanceList.children.map((row) => textOf(row));
+    assert.ok(rows.some((line) => line.includes('周额度档位') && line.includes('5.000000')));
+    assert.ok(rows.some((line) => line.includes('本周剩余 / 余额 / 欠额') && line.includes('请到门户查看')));
+    // 旧账本数值不得出现在面板上。
+    assert.equal(textOf(mod.els.balanceList).includes('2.500000'), false);
+    assert.equal(textOf(mod.els.balanceList).includes('0.000000'), false);
+    const link = mod.els.balanceList.children
+        .flatMap((row) => row.children)
+        .find((node) => node.tagName === 'A');
+    assert.equal(link.href, 'https://gateway.apercus.ai/portal/billing');
+    assert.equal(link.rel, 'noopener noreferrer');
+    assert.equal(link.target, '_blank');
+    assert.ok(mod.els.balanceNote.textContent.includes('门户'));
 });
 
 test('context meter colors at 90% and 100% of H and never blocks on dry runs', async () => {
@@ -1452,7 +1554,7 @@ test('apply-model 409 rolls custom_url/custom_model back (F10)', async () => {
     queryFixtures.apply = { error: { code: 'not_connected', message: '未授权' } };
     await mod.refreshModels();
     await settle();
-    modelRow('model-a').click();
+    chooseModel('model-a');
     mod.modelDialogConfirm.click();
     await settle();
 
@@ -1470,7 +1572,7 @@ test('apply-model network uncertainty keeps the gateway URL and asks the user to
     queryFixtures.applyNetworkError = true;
     await mod.refreshModels();
     await settle();
-    modelRow('model-a').click();
+    chooseModel('model-a');
     mod.modelDialogConfirm.click();
     await settle();
 
@@ -1677,7 +1779,7 @@ test('I2: PRESET_CHANGED same-URL cleanup is deduped briefly and resets when thi
     ctx.chatCompletionSettings.chat_completion_source = 'openai';
     await mod.refreshModels();
     await settle();
-    modelRow('model-a').click();
+    chooseModel('model-a');
     mod.modelDialogConfirm.click();
     await settle();
     assert.equal(applyCalls.length, 1);
@@ -2019,6 +2121,59 @@ test('G10b: confirmed login cleanup hides the retryable logout button', async ()
     await settle();
     assert.equal(mod.els.logoutButton.hidden, false);
     assert.ok(mod.els.logoutButton.textContent.includes('重试清理'));
+});
+
+test('G10c: a transient invalid must not clear a third-party Custom URL or offer logout retry', async () => {
+    // 服务端在「登录确认失效、本地收尾还没落定」时回 login_invalid_pending。
+    // 这一拍它不带任何清理旗标。若 UI 把它当终态，就会强清用户自配的第三方
+    // URL/模型（不可逆的用户设置损失），还会放出「退出登录（重试清理）」把
+    // 用户推进一次注定失败的 logout。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'third-party-model';
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalid_pending',
+    };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1',
+        '暂态不得改动用户的第三方 Custom URL');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'third-party-model',
+        '暂态不得改动用户的第三方 Custom 模型');
+    assert.equal(saveCount, 0, '暂态不得写设置（实得 ' + saveCount + ' 次保存）');
+    assert.equal(mod.els.logoutButton.hidden, true,
+        '暂态不得放出「退出登录（重试清理）」');
+    assert.equal(mod.els.loginButton.disabled, false,
+        '暂态不该把用户锁在「正在连接」里');
+    // 暂态必须保留有界复查：仅修 reason 而停表，会让一次稍后自动落定的清理
+    // 永久停在「正在确认登录状态」，直到用户手动展开面板。
+    assert.notEqual(mod.state.statusRefreshTimer, null,
+        '暂态必须保留周期复查（表被停掉就再也不会自愈）');
+    // 主状态行与登录提示必须一致：暂态时主行不能还写「登录已失效」。
+    assert.equal(mod.els.statusLine.textContent.includes('登录已失效'), false,
+        '暂态的主状态行不得写终态文案（实得 ' + JSON.stringify(mod.els.statusLine.textContent) + '）');
+    assert.ok(mod.els.statusLine.textContent.includes('正在确认登录状态'),
+        '暂态的主状态行应写「正在确认登录状态」（实得 '
+        + JSON.stringify(mod.els.statusLine.textContent) + '）');
+
+    // 收尾落定为终态：这时才处理 Custom 清理与重试入口。
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalidated',
+        local_cleared: true,
+        custom_cleared: false,
+    };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.logoutButton.hidden, false);
+    assert.ok(mod.els.logoutButton.textContent.includes('重试清理'));
+    mod.stopStatusRefresh();
 });
 
 // ===== G11：授权页打开时序 =====
@@ -2577,10 +2732,13 @@ test('I7: uncertain settings persistence (degraded host) aborts before writing a
         assert.equal(legacy.state.status && legacy.state.status.ok, true);
         await legacy.refreshModels();
         await settle();
-        const row = legacy.els.modelsList.children
-            .find((child) => textOf(child).includes('model-a'));
-        assert.ok(row, 'model row rendered');
-        row.click();
+        const option = legacy.els.modelsSelect.children
+            .find((child) => child.value === 'model-a');
+        assert.ok(option, 'model option rendered');
+        legacy.els.modelsSelect.value = 'model-a';
+        for (const handler of legacy.els.modelsSelect.listeners.change || []) {
+            handler({ target: legacy.els.modelsSelect });
+        }
         legacy.modelDialogConfirm.click();
         // 降级路径固定等待 250ms 后才判定 uncertain。
         await new Promise((resolve) => setTimeout(resolve, 400));
@@ -2597,4 +2755,221 @@ test('I7: uncertain settings persistence (degraded host) aborts before writing a
     } finally {
         globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__ = defaultNativeSave;
     }
+});
+
+test('a model catalog refresh keeps the select closed so a stale entry cannot be submitted', async () => {
+    // 刷新在途时目录还是旧的。下拉打开的确认弹窗走 /apply-model，而服务端
+    // 不复核成员资格——旧目录里刚被新目录移除的模型仍会被写进 Custom key。
+    // 只禁「重新接入」按钮而放开下拉，等于把同一条口子留在侧面。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.els.modelsSelect.disabled, false, '目录就绪时下拉可用');
+
+    const gate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: gate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true, '刷新在途');
+    assert.equal(mod.els.modelsSelect.disabled, true, '在途时下拉必须关闭');
+    assert.equal(mod.els.modelsReapply.disabled, true, '在途时按钮同样关闭');
+
+    // 期间一次普通渲染（例如 /status 周期刷新）不得把它打开。
+    mod.renderModels();
+    assert.equal(mod.els.modelsSelect.disabled, true, '渲染不得越过在途状态放开下拉');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.els.modelsSelect.disabled, false, '刷新落定后恢复');
+    assert.equal(modelOption('model-b'), null, '目录已按新响应替换');
+});
+
+test('a periodic status refresh that preempts the focus check still refreshes the summary', async () => {
+    // 切回窗口时先跑一次 /status 确认代际。周期刷新可能抢占它——被抢占的那次
+    // 直接让路、不更新 state.status，而周期刷新自己只更新状态、不补摘要。若
+    // 焦点回调只等自己那一发，摘要就停在旧值。
+    resetAll();
+    mod.els.drawerIcon.classList.add('up');
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.state.statusRefreshMs, 60 * 1000, '展开态为短周期');
+
+    const focusGate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: focusGate.promise, value: statusPayload() }];
+    const before = summaryCalls;
+    for (const handler of windowListeners.focus) handler({ type: 'focus' });
+    await settle();
+    // 周期刷新后发、先返回（同一代际）。
+    await mod.refreshStatus();
+    await settle();
+    focusGate.resolve();
+    await settle();
+    await settle();
+    assert.ok(summaryCalls > before,
+        '焦点回调必须仍补取摘要，即使它自己那一发被抢占（'
+        + before + ' → ' + summaryCalls + '）');
+    mod.stopStatusRefresh();
+});
+
+test('a focus refresh that throws during render must not lose the summary refetch', async () => {
+    // 焦点回调若 await refreshStatus() 的返回值，渲染阶段抛错会让它变成一条
+    // rejected 链：补刷回调根本不进，还留下未处理的拒绝。refreshStatus 把记录
+    // 链归一化后，后发刷新成功时摘要仍按最终授权态补刷。
+    //
+    // 抛点必须在 renderStatus 里，不能在「正在读取…」那行——那行现在有独立的
+    // 保护，在那里抛什么都没发生，测试就测不到想测的东西。这里让 renderStatus
+    // 读 statusLine 的 textContent 时抛：前置写入走 setter，渲染读走 getter。
+    resetAll();
+    mod.els.drawerIcon.classList.add('up');
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    const before = summaryCalls;
+
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    const originalStatusLine = mod.els.statusLine;
+    let armThrow = false;
+    try {
+        Object.defineProperty(mod.els, 'statusLine', {
+            configurable: true,
+            get() {
+                // 只在 armed 之后、且读取 textContent 时抛（渲染阶段）。
+                if (armThrow) {
+                    armThrow = false;
+                    throw new Error('render blew up');
+                }
+                return originalStatusLine;
+            },
+            set(value) { originalStatusLine.textContent = value; },
+        });
+        armThrow = true;
+        for (const handler of windowListeners.focus) {
+            try {
+                handler({ type: 'focus' });
+            } catch {
+                // 渲染异常：下面断言补刷与未处理拒绝。
+            }
+        }
+        await settle();
+        await settle();
+    } finally {
+        Object.defineProperty(mod.els, 'statusLine', {
+            configurable: true,
+            writable: true,
+            value: originalStatusLine,
+        });
+    }
+    await mod.refreshStatus();
+    await settle();
+    await settle();
+    assert.equal(unhandled.length, 0,
+        '不得留下未处理的拒绝（实得 ' + unhandled.length + ' 条）');
+    assert.ok(summaryCalls > before,
+        '后发刷新成功后摘要必须补刷（' + before + ' → ' + summaryCalls + '）');
+    process.off('unhandledRejection', onUnhandled);
+    mod.stopStatusRefresh();
+});
+
+
+test('non-chat model options stay disabled and cannot open the confirm dialog', async () => {
+    // 协议面不可接入的模型在下拉里保留（让用户看见目录内容），但必须 disabled，
+    // 且即使被程序化选中也不得弹出确认弹窗。
+    resetAll();
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['anthropic'] },
+        ],
+    };
+    await mod.refreshModels();
+    await settle();
+    const option = modelOption('model-b');
+    assert.ok(option, 'model-b 仍列在目录中');
+    assert.equal(option.disabled, true);
+    assert.ok(option.textContent.includes('未适配协议面'));
+    // 程序化选中并触发 change：不得弹窗、不得发 /apply-model。
+    mod.els.modelsSelect.value = 'model-b';
+    for (const handler of mod.els.modelsSelect.listeners.change || []) {
+        handler({ target: mod.els.modelsSelect });
+    }
+    assert.equal(mod.modelDialog.open, false);
+    assert.equal(applyCalls.length, 0);
+});
+
+test('clicking "re-apply current model" opens the confirm dialog for the current model', async () => {
+    // 模型选择改成预选 <select> 后，重选当前项不再触发 change 事件——Custom
+    // 凭据在别处被清掉时，用户就没有任何入口重新接入。这个按钮是那条唯一路径，
+    // 必须真的点得动：只断言它在刷新期间被禁用，抓不到「点了没反应」。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://gateway.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.els.modelsReapply.disabled, false, '当前模型在目录内且可接入：按钮可用');
+
+    assert.equal(mod.modelDialog.open, false);
+    mod.els.modelsReapply.click();
+    assert.equal(mod.modelDialog.open, true, '点击必须弹出确认弹窗');
+    assert.ok(mod.modelDialogLine.textContent.includes('model-a'),
+        '弹窗必须是当前模型（实得 ' + mod.modelDialogLine.textContent + '）');
+    assert.equal(applyCalls.length, 0, '仅弹窗，尚未写入');
+    mod.modelDialogCancel.click();
+});
+
+test('the summary block renders the fetched amounts and clears them when the generation changes', async () => {
+    // 只数请求次数抓不到「取到了但没画出来」，也抓不到「换绑后旧金额没清」。
+    // 这两件才是摘要面最危险的失效：前者让用户看不到钱，后者把上一个账号的
+    // 钱数画在新绑定下。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summary = summaryPayload();
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await settle();
+    const text = textOf(mod.els.summaryBlock);
+    // 9000000 微度 = 9.000000（插件按 6 位小数展示）。
+    assert.ok(text.includes('9.000000'),
+        '摘要必须把金额画出来（实得 ' + JSON.stringify(text.slice(0, 200)) + '）');
+
+    // 响应携带与当前绑定不符的代际：必须丢弃，不能当成本绑定的金额。
+    // 这是「同名账号重绑后旧余额挂在新绑定下」的唯一闸门——只数请求次数、
+    // 或只比 username，都抓不到。
+    const stale = summaryPayload(TEST_GENERATION_B);
+    stale.summary.total_remaining = 111000000; // 11.1 若被接受就会画出来
+    queryFixtures.summary = stale;
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.state.summary, null, '代际不匹配的响应必须丢弃');
+    const staleText = textOf(mod.els.summaryBlock);
+    assert.equal(staleText.includes('11.100000'), false,
+        '不得渲染代际不符的金额（实得 ' + JSON.stringify(staleText.slice(0, 200)) + '）');
+
+    // 换代际（同名账号重绑也是这条路径）：旧金额必须立即清空。
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    await mod.refreshStatus();
+    assert.equal(mod.state.summary, null, '代际变化即清空摘要');
+    const after = textOf(mod.els.summaryBlock);
+    assert.equal(after.includes('9.000000'), false,
+        '换绑后不得残留旧账号金额（实得 ' + JSON.stringify(after.slice(0, 200)) + '）');
 });

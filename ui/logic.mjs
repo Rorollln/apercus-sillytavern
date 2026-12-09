@@ -187,6 +187,12 @@ export function parseStatus(payload) {
     const message = payload.message === undefined ? '' : payload.message;
     if (typeof code !== 'string') return { ok: false, reason: 'status_code_invalid' };
     if (typeof message !== 'string') return { ok: false, reason: 'status_message_invalid' };
+    // 账号代际：老网关不带该字段 → 空串（只用于兼容解析，绝不用于渲染）。
+    // 存在但形状不符 → 整个状态判坏，避免半坏的值被当成本次绑定的标识。
+    const authGeneration = payload.auth_generation === undefined ? '' : payload.auth_generation;
+    if (typeof authGeneration !== 'string' || authGeneration.length > 64) {
+        return { ok: false, reason: 'status_generation_invalid' };
+    }
 
     const protocols = {};
     if (payload.protocols !== undefined) {
@@ -215,6 +221,8 @@ export function parseStatus(payload) {
             custom_cleared: customCleared,
             code,
             message,
+            // 空串＝「这次 /status 没给出代际」（老网关或尚未回填），不是错误。
+            auth_generation: authGeneration,
             protocols: Object.freeze(protocols),
         }),
     };
@@ -353,40 +361,69 @@ export function parseBalance(payload) {
             wallet_stale: payload.wallet_stale,
             observed_at: payload.observed_at,
             penalty_input_threshold: parsePenaltyIntegerString(payload.penalty_input_threshold),
-            penalty_multiplier: parsePenaltyIntegerString(payload.penalty_multiplier),
+            // BILL-08：K 的契约下限是 1000，且规范写法为四位以上、首位非零。
+            penalty_multiplier: typeof payload.penalty_multiplier === 'string'
+                && /^[1-9][0-9]{3,}$/.test(payload.penalty_multiplier)
+                ? parsePenaltyIntegerString(payload.penalty_multiplier)
+                : null,
         }),
     };
 }
 
 /**
+ * 门户账单页（查额度与发放状态）。固定网关 host，与授权页同源校验口径；
+ * 只作展示入口，不携带任何凭据（门户登录在浏览器里完成）。
+ */
+export const PORTAL_BILLING_URL = 'https://gateway.apercus.ai/portal/billing';
+
+/**
  * Build the display rows for a parsed balance. Weekly remaining, permanent
- * balance, and debt remain separate strings. A stale ledger
- * (`wallet_stale=true`) is shown as "未知", never as usable quota; a
- * `needs_refresh` snapshot is flagged but keeps the raw values. `penalty`
- * carries parsed H/K (string|null): null renders as "未知"; K is display-only
- * (no client-side surcharge math).
+ * balance, and debt remain separate strings. Under pass authority
+ * (`wallet_stale=true`) the gateway stops maintaining the ledger fields
+ * (`permanent_balance` / `debt` / `weekly_quota_*` / `quota_date`), so this
+ * panel never renders them as usable balance: it shows the live effective
+ * quota tier (`weekly_quota`, same source as `/me`
+ * `effective_benefits.weekly_quota`) and points the user at the portal for
+ * remaining/grant state. A `needs_refresh` legacy snapshot keeps the raw
+ * values with a warning. `penalty` carries parsed H/K (string|null): null
+ * renders as "未知"; K is display-only (no client-side surcharge math).
  * @param {ReturnType<typeof parseBalance>['value']} balance
  */
 export function balanceRows(balance) {
     const stale = balance.wallet_stale === true;
-    const display = (value) => (stale ? '未知' : value);
+    if (stale) {
+        return {
+            rows: [
+                // 档位是实时生效权益；不是剩余，也不用于准入判断。
+                { key: 'weekly_quota', label: '周额度档位（生效权益）', value: balance.weekly_quota },
+                { key: 'wallet_detail', label: '本周剩余 / 余额 / 欠额', value: '请到门户查看' },
+            ],
+            penalty: {
+                threshold: typeof balance.penalty_input_threshold === 'string' ? balance.penalty_input_threshold : null,
+                multiplier: typeof balance.penalty_multiplier === 'string' ? balance.penalty_multiplier : null,
+            },
+            warning: '通行证是账权权威：旧钱包的剩余/余额/账周字段已停止维护，本面板不推算可用余额。额度发放与剩余以门户账单为准。',
+            quotaDate: '未知',
+            observedAt: balance.observed_at,
+            portalLink: PORTAL_BILLING_URL,
+        };
+    }
     return {
         rows: [
-            { key: 'weekly_quota_remaining', label: '本周剩余', value: display(balance.weekly_quota_remaining) },
-            { key: 'permanent_balance', label: '长期余额', value: display(balance.permanent_balance) },
-            { key: 'debt', label: '欠额', value: display(balance.debt) },
+            { key: 'weekly_quota_remaining', label: '本周剩余', value: balance.weekly_quota_remaining },
+            { key: 'permanent_balance', label: '长期余额', value: balance.permanent_balance },
+            { key: 'debt', label: '欠额', value: balance.debt },
         ],
         penalty: {
             threshold: typeof balance.penalty_input_threshold === 'string' ? balance.penalty_input_threshold : null,
             multiplier: typeof balance.penalty_multiplier === 'string' ? balance.penalty_multiplier : null,
         },
-        warning: stale
-            ? '钱包字段已停止维护，余额不可用于判断。'
-            : balance.needs_refresh
-                ? '账本待刷新：当前账周不是本周，以下数值不是本周可调用余额。'
-                : null,
+        warning: balance.needs_refresh
+            ? '账本待刷新：当前账周不是本周，以下数值不是本周可调用余额。'
+            : null,
         quotaDate: balance.quota_date,
         observedAt: balance.observed_at,
+        portalLink: null,
     };
 }
 
@@ -1729,3 +1766,138 @@ export function isGatewayCustomTarget(settings) {
     return true;
 }
 
+
+// ── 账户摘要（v1.79 plugin/me/account-summary）──
+//
+// 三件事在这个文件里：解析服务端返回的 {generation, summary}、把微度整数格式化成
+// 六位小数、把摘要投影成展示行。渲染条件（代际三路全等）留在 ui/index.js ——
+// 那是状态机，不是纯函数。
+
+/** 摘要里八个非空金额键；四个 plan_* 单独判（同 null 或同非 null）。 */
+const SUMMARY_MONEY_FIELDS = Object.freeze([
+    'paid_balance',
+    'project_free_balance',
+    'reserved',
+    'debt',
+    'pending_topup',
+    'issuable',
+    'last_updated',
+    'total_remaining',
+]);
+
+const SUMMARY_PLAN_FIELDS = Object.freeze([
+    'plan_total',
+    'plan_weekly_used',
+    'plan_weekly_remaining',
+    'plan_expires_at',
+]);
+
+function isNonNegativeSafeInteger(value) {
+    return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Parse the server-side summary envelope. The gateway's thirteen keys are
+ * validated field by field; a bad key rejects the whole payload (a partially
+ * valid snapshot would display a made-up balance). `generation` must be a
+ * non-empty string — an empty one is not renderable, by design.
+ * @param {unknown} payload
+ */
+export function parseAccountSummaryEnvelope(payload) {
+    if (!isPlainObject(payload)) return { ok: false, reason: 'summary_envelope_invalid' };
+    const generation = payload.generation;
+    if (typeof generation !== 'string' || generation.length === 0 || generation.length > 64) {
+        return { ok: false, reason: 'summary_generation_invalid' };
+    }
+    const summary = payload.summary;
+    if (!isPlainObject(summary)) return { ok: false, reason: 'summary_invalid' };
+    for (const field of SUMMARY_MONEY_FIELDS) {
+        if (!isNonNegativeSafeInteger(summary[field])) {
+            return { ok: false, reason: `summary_${field}_invalid` };
+        }
+    }
+    const planValues = SUMMARY_PLAN_FIELDS.map((field) => summary[field]);
+    const filled = planValues.filter((value) => value !== null && value !== undefined).length;
+    if (filled !== 0 && filled !== SUMMARY_PLAN_FIELDS.length) {
+        return { ok: false, reason: 'summary_plan_partial' };
+    }
+    if (filled === SUMMARY_PLAN_FIELDS.length) {
+        for (let index = 0; index < SUMMARY_PLAN_FIELDS.length; index += 1) {
+            if (!isNonNegativeSafeInteger(planValues[index])) {
+                return { ok: false, reason: `summary_${SUMMARY_PLAN_FIELDS[index]}_invalid` };
+            }
+        }
+        // 到期时刻 0 表示「未知」，不是合法时刻。
+        if (summary.plan_expires_at < 1) {
+            return { ok: false, reason: 'summary_plan_expires_at_invalid' };
+        }
+    }
+    if (!isNonNegativeSafeInteger(summary.observed_at) || summary.observed_at < 1) {
+        return { ok: false, reason: 'summary_observed_at_invalid' };
+    }
+    const value = { observed_at: summary.observed_at };
+    for (const field of SUMMARY_MONEY_FIELDS) value[field] = summary[field];
+    for (const field of SUMMARY_PLAN_FIELDS) {
+        value[field] = filled === 0 ? null : summary[field];
+    }
+    return { ok: true, value: Object.freeze({ generation, summary: Object.freeze(value) }) };
+}
+
+/**
+ * Format a micro-unit integer as a six-decimal string. Uses BigInt integer
+ * division so no float ever touches the value: 1e18 micro would lose precision
+ * as a Number. Negative input returns null (debt is reported as its own key,
+ * never as a negative balance).
+ * @param {number} micro
+ */
+export function formatMicroAmount(micro) {
+    if (!isNonNegativeSafeInteger(micro)) return null;
+    const total = BigInt(micro);
+    const scale = 1000000n;
+    const whole = total / scale;
+    const fraction = total % scale;
+    return `${whole}.${fraction.toString().padStart(6, '0')}`;
+}
+
+/**
+ * Rows for the summary block. `debt = 0` is shown explicitly as 0 rather than
+ * hidden — hiding it would read as "unknown", which is a different state.
+ * @param {ReturnType<typeof parseAccountSummaryEnvelope>['value']['summary']} summary
+ */
+export function accountSummaryRows(summary) {
+    const rows = [
+        { key: 'total_remaining', label: '总剩余（本项目免费额度）', value: formatMicroAmount(summary.total_remaining) },
+        { key: 'paid_balance', label: '付费余额', value: formatMicroAmount(summary.paid_balance) },
+        { key: 'debt', label: '欠额', value: formatMicroAmount(summary.debt) },
+    ];
+    if (summary.plan_total === null) {
+        rows.push({ key: 'plan', label: '套餐', value: '无套餐' });
+        return { rows, hasPlan: false };
+    }
+    rows.push({ key: 'plan_weekly', label: '本周套餐剩余 / 总量', value: `${formatMicroAmount(summary.plan_weekly_remaining)} / ${formatMicroAmount(summary.plan_total)}` });
+    rows.push({ key: 'plan_expires_at', label: '套餐到期', value: formatUtcTimestamp(summary.plan_expires_at) });
+    return { rows, hasPlan: true };
+}
+
+/** UTC 秒 → YYYY-MM-DD（只到日；精确时刻对用户没有意义）。 */
+function formatUtcTimestamp(seconds) {
+    if (!isNonNegativeSafeInteger(seconds) || seconds < 1) return '未知';
+    const date = new Date(seconds * 1000);
+    if (Number.isNaN(date.getTime())) return '未知';
+    return date.toISOString().slice(0, 10);
+}
+
+/**
+ * 代际三路全等判据：响应携带的代际 == 最近一次 /status 确认的非空代际 ==
+ * 发起请求时记录的值。任一不等即不渲染——这是跨账号展示的唯一闸门。
+ * 空值一律判不等（空值只用于兼容解析，绝不参与渲染）。
+ * @param {string} responseGeneration
+ * @param {string} statusGeneration
+ * @param {string} requestGeneration
+ */
+export function summaryGenerationMatches(responseGeneration, statusGeneration, requestGeneration) {
+    if (typeof responseGeneration !== 'string' || responseGeneration.length === 0) return false;
+    if (typeof statusGeneration !== 'string' || statusGeneration.length === 0) return false;
+    if (typeof requestGeneration !== 'string' || requestGeneration.length === 0) return false;
+    return responseGeneration === statusGeneration && responseGeneration === requestGeneration;
+}
