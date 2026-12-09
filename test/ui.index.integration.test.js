@@ -318,6 +318,7 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/balance`) {
         balanceCalls += 1;
         fetchEvents.push('/balance');
+        if (queryFixtures.balanceDeferred) await queryFixtures.balanceDeferred;
         if (queryFixtures.balanceError) {
             return jsonError(queryFixtures.balanceError.status || 502, queryFixtures.balanceError.code || 'upstream_unavailable', queryFixtures.balanceError.message || '额度失败');
         }
@@ -525,12 +526,21 @@ function resetAll() {
     delete queryFixtures.applyDeferred;
     delete queryFixtures.applyGateQueue;
     delete queryFixtures.saveGate;
+    delete queryFixtures.balanceDeferred;
+    delete queryFixtures.statusDeferred;
     mod.state.keys = null;
     mod.state.keysError = null;
     mod.state.models = null;
     mod.state.modelsError = null;
     mod.state.balance = null;
     mod.state.balanceError = null;
+    mod.state.summary = null;
+    mod.state.summaryError = null;
+    mod.state.summaryGeneration = '';
+    mod.state.quotaBindingConflict = false;
+    mod.state.quotaConflictHoldStatus = false;
+    // 单调自增（不清零）：上一测试遗留的在途余额响应会因序号不符被丢弃。
+    mod.state.quotaConflictSeq += 1;
     mod.state.contextMeter = { used: null, max: null };
     mod.state.authIdentity = null;
     mod.state.connectPending = false;
@@ -2947,29 +2957,253 @@ test('the summary block renders the fetched amounts and clears them when the gen
     await mod.refreshStatus();
     await mod.refreshAccountSummary();
     await settle();
-    const text = textOf(mod.els.summaryBlock);
-    // 9000000 微度 = 9.000000（插件按 6 位小数展示）。
-    assert.ok(text.includes('9.000000'),
-        '摘要必须把金额画出来（实得 ' + JSON.stringify(text.slice(0, 200)) + '）');
+    // 收起态只画一个数：9000000 微度 = 9.000000（按 6 位小数展示）。
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000',
+        '摘要必须把金额画在收起态（实得 ' + JSON.stringify(mod.els.quotaPreviewValue.textContent) + '）');
+    assert.equal(mod.els.quotaDetails.open, false, '额度明细默认收起');
+    // 明细里不重复同一笔总剩余，只保留其余金额与套餐信息。
+    assert.equal(textOf(mod.els.summaryBlock).includes('总剩余（本项目免费额度）'), false,
+        '总剩余不应在明细中重复');
+    assert.ok(textOf(mod.els.summaryBlock).includes('无套餐'), '明细必须保留其余摘要字段');
+    assert.equal(mod.els.balanceGroup.hidden, true,
+        '摘要可用时旧钱包快照整组隐藏，避免两套数字并排');
 
-    // 响应携带与当前绑定不符的代际：必须丢弃，不能当成本绑定的金额。
+    // 响应携带与当前绑定不符的代际：必须丢弃，且不允许回退到旧钱包数字。
     // 这是「同名账号重绑后旧余额挂在新绑定下」的唯一闸门——只数请求次数、
     // 或只比 username，都抓不到。
     const stale = summaryPayload(TEST_GENERATION_B);
-    stale.summary.total_remaining = 111000000; // 11.1 若被接受就会画出来
+    stale.summary.total_remaining = 11100000; // 11.100000 若被接受就会画出来
     queryFixtures.summary = stale;
     await mod.refreshAccountSummary();
     await settle();
     assert.equal(mod.state.summary, null, '代际不匹配的响应必须丢弃');
-    const staleText = textOf(mod.els.summaryBlock);
-    assert.equal(staleText.includes('11.100000'), false,
-        '不得渲染代际不符的金额（实得 ' + JSON.stringify(staleText.slice(0, 200)) + '）');
+    assert.equal(mod.state.quotaBindingConflict, true, '代际不匹配同时作废旧钱包缓存');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用',
+        '不得渲染代际不符的金额，也不得回退旧钱包（实得 ' + JSON.stringify(mod.els.quotaPreviewValue.textContent) + '）');
 
-    // 换代际（同名账号重绑也是这条路径）：旧金额必须立即清空。
+    // 绑定重新对上 A：摘要成功后冲突解除，并恢复显示同一笔数字。
+    queryFixtures.summary = summaryPayload();
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+    assert.equal(mod.state.quotaBindingConflict, false, '成功取回即解除冲突');
+
+    // 换代际（同名账号重绑也是这条路径）：旧金额必须立即清空，且在 B 的
+    // 摘要响应落定前保持空——否则旧数字会趁新数据未到的窗口重新露面。
     queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    let releaseB;
+    queryFixtures.summaryDeferred = new Promise((resolve) => { releaseB = resolve; });
     await mod.refreshStatus();
     assert.equal(mod.state.summary, null, '代际变化即清空摘要');
-    const after = textOf(mod.els.summaryBlock);
-    assert.equal(after.includes('9.000000'), false,
-        '换绑后不得残留旧账号金额（实得 ' + JSON.stringify(after.slice(0, 200)) + '）');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '尚未加载',
+        '换绑后不得残留旧账号金额（实得 ' + JSON.stringify(mod.els.quotaPreviewValue.textContent) + '）');
+    releaseB();
+    await settle();
+});
+
+test('quota preview falls back to the legacy weekly remaining when the summary is unavailable', async () => {
+    // 收起态只允许一个数字。摘要面 503 时不能显示 0，也不能拿别的字段冒充；
+    // 旧钱包仍是非 stale 模式（摘要面尚未上线/降级）时，先显示本周剩余。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaDetails.open, false, '额度明细默认收起');
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余',
+        '摘要不可用时才回退本周剩余');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+    assert.equal(mod.els.balanceGroup.hidden, false, '摘要不可用时旧钱包明细保留');
+
+    // 摘要恢复后，收起态切回权威口径，旧钱包明细整组隐藏。
+    queryFixtures.summaryStatus = 200;
+    delete queryFixtures.summary;
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '当前剩余额度');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+    assert.equal(mod.els.balanceGroup.hidden, true);
+});
+
+test('a needs_refresh legacy snapshot is not promoted to the collapsed preview', async () => {
+    // 旧账本跨周未刷新时，那些字段不是本周可调用余额；收起态只能显示
+    // 「暂不可用」，原始值与警告留在展开明细里。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    queryFixtures.balance = { ...defaultQueryFixtures().balance, needs_refresh: true };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+    assert.equal(mod.els.quotaPreviewValue.textContent.includes('2.500000'), false,
+        '待刷新账本不得当作当前剩余');
+    assert.ok(mod.els.balanceNote.textContent.includes('账本待刷新'),
+        '警告必须保留在明细里');
+    assert.ok(textOf(mod.els.balanceList).includes('2.500000'),
+        '原始值仍可在展开明细中核对');
+});
+
+test('binding_changed invalidates the cached wallet until /status revalidates', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000',
+        '摘要未上线时先按旧钱包回退');
+
+    // 摘要面报绑定已变：旧钱包缓存必须同时失效，不得继续当回退数字。
+    // 同时把冲突后自动发起的 /status 挂住，检验「确认前不解除」的窗口。
+    queryFixtures.summaryStatus = 409;
+    queryFixtures.summary = { error: { code: 'binding_changed', message: '登录状态已变更，请稍后重试' } };
+    const statusGate = {};
+    statusGate.promise = new Promise((resolve) => { statusGate.resolve = resolve; });
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, true);
+    assert.equal(mod.state.balance, null, '旧钱包缓存必须一并失效');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+    // 整组旧行都必须清掉，而不只是本周剩余那一行。
+    assert.equal(textOf(mod.els.balanceList).includes('1.000000'), false,
+        '旧钱包明细必须整组清空');
+    assert.equal(textOf(mod.els.balanceList).includes('2.500000'), false);
+
+    // /status 重新确认绑定：冲突解除，但数字要重新取，不得沿用冲突前的缓存。
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, false);
+    assert.equal(mod.els.quotaPreviewValue.textContent, '尚未加载');
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+});
+
+test('a pre-conflict balance response cannot repopulate the preview after a local status repaint', async () => {
+    // 场景：余额请求发出后、响应回来前，摘要面发现绑定已变。期间酒馆的
+    // onlineStatus 事件用缓存 status 重绘面板——这种重绘不是服务端确认，
+    // 不得解除冲突；随后落地的旧余额响应也必须被作废。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await settle();
+
+    const balanceGate = {};
+    balanceGate.promise = new Promise((resolve) => { balanceGate.resolve = resolve; });
+    queryFixtures.balanceDeferred = balanceGate.promise;
+    const pendingBalance = mod.refreshBalance();
+    await settle();
+
+    // 冲突发生；冲突后自动发起的 /status 挂住，先看冲突窗口。
+    queryFixtures.summaryStatus = 409;
+    queryFixtures.summary = { error: { code: 'binding_changed', message: '登录状态已变更，请稍后重试' } };
+    const statusGate = {};
+    statusGate.promise = new Promise((resolve) => { statusGate.resolve = resolve; });
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, true);
+
+    // 本地重绘（缓存 status）不得解除冲突。
+    mod.renderStatus();
+    assert.equal(mod.state.quotaBindingConflict, true, '本地重绘不是服务端确认');
+
+    // 释放冲突前发出的余额响应：必须丢弃，不得回填预览。
+    balanceGate.resolve();
+    await pendingBalance;
+    await settle();
+    assert.equal(mod.state.balance, null);
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+
+    // 释放冲突后的 /status：确认当前绑定后才允许解除。
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, false);
+});
+
+test('a summary request started before a conflict cannot restore the old amount', async () => {
+    // 摘要请求先发出、余额面后报 409：旧摘要响应即便代际仍匹配 A，也不得
+    // 借冲突解除的窗口把旧金额重画出来。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summary = summaryPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+
+    const summaryGate = {};
+    summaryGate.promise = new Promise((resolve) => { summaryGate.resolve = resolve; });
+    queryFixtures.summaryDeferred = summaryGate.promise;
+    const pendingSummary = mod.refreshAccountSummary();
+    await settle();
+
+    // 余额面回 409：冲突发生；冲突后自动 /status 挂住。
+    queryFixtures.balanceError = { status: 409, code: 'binding_changed', message: '登录状态已变更，请稍后重试' };
+    const statusGate = {};
+    statusGate.promise = new Promise((resolve) => { statusGate.resolve = resolve; });
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, true);
+    assert.equal(mod.state.summary, null);
+
+    // 释放早于冲突的摘要响应：必须丢弃，不得恢复 9.000000。
+    summaryGate.resolve();
+    await pendingSummary;
+    await settle();
+    assert.equal(mod.state.summary, null, '早于冲突的摘要响应必须丢弃');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, false);
+});
+
+test('logout_in_flight keeps the fallback blocked across a same-generation authorized status', async () => {
+    // 退出流程还在撤远程凭据时，同代际的 authorized /status 不代表绑定可用；
+    // 冲突必须保留，直到摘要面重新取回成功或绑定变化。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summary = summaryPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+
+    queryFixtures.summaryStatus = 409;
+    queryFixtures.summary = { error: { code: 'logout_in_flight', message: '正在退出登录' } };
+    const statusGate = {};
+    statusGate.promise = new Promise((resolve) => { statusGate.resolve = resolve; });
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, true);
+    assert.equal(mod.state.quotaConflictHoldStatus, true);
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+
+    // 同代际的 authorized /status 落地：冲突不能解除。
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, true, 'logout_in_flight 期间不得解除');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '暂不可用');
+
+    // 冲突之后发起的摘要请求成功：解除冲突并恢复金额。
+    queryFixtures.summaryStatus = 200;
+    delete queryFixtures.summary;
+    await mod.refreshAccountSummary();
+    await settle();
+    assert.equal(mod.state.quotaBindingConflict, false);
+    assert.equal(mod.state.quotaConflictHoldStatus, false);
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
 });

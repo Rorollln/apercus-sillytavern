@@ -258,6 +258,56 @@ test('a logout starting mid-flight blocks the summary at the locked recheck', as
     await logoutPromise;
 });
 
+test('a logout starting during the locked binding re-read reports logout_in_flight', async () => {
+    // 锁内复核早于这次 logout 进入（锁入口的 isLogoutInFlight 当时为假），
+    // 只有发送前那一道复核能拦住它。这里必须报 logout_in_flight 而不是
+    // binding_changed：logout 已 bump 世代但清盘还排在本锁后面，期间 /status
+    // 仍可能返回同一代际的 authorized；报 binding_changed 会让 UI 把冲突交给
+    // /status 解除，旧绑定的钱包数字随后又能回退展示。
+    const binding = mutableBinding({
+        loginCredential: 'cred_a', key: 'k', username: 'alice', authGeneration: GEN_A,
+    });
+    let readCalls = 0;
+    let lockedReadStarted;
+    const lockedReadStartedPromise = new Promise((resolve) => { lockedReadStarted = resolve; });
+    let releaseLockedRead;
+    const lockedReadGate = new Promise((resolve) => { releaseLockedRead = resolve; });
+    const readBinding = async () => {
+        readCalls += 1;
+        if (readCalls === 2) {
+            // 第二次读发生在摘要 handler 的 root lock 内：挂住它，让测试在这个
+            // 窗口里启动 logout。
+            lockedReadStarted();
+            await lockedReadGate;
+        }
+        return binding.state.loginCredential ? { ...binding.state } : null;
+    };
+    let releaseLogout;
+    const logoutGate = new Promise((resolve) => { releaseLogout = resolve; });
+    const core = createCore({
+        readBinding,
+        clearBinding: async () => ({ envelope: true, custom: true }),
+        fetchImpl: async (url) => {
+            if (url.endsWith('/logout')) {
+                await logoutGate;
+                return statusResponse(200);
+            }
+            return jsonResponse(validSummary());
+        },
+    });
+    const summaryPromise = call(core.handlers.accountSummary, summaryReq());
+    await lockedReadStartedPromise;
+    const logoutPromise = call(core.handlers.logout, postReq('/api/plugins/apercus-gateway/logout'));
+    await tick();
+    releaseLockedRead();
+    const result = await summaryPromise;
+    assert.equal(result.statusCode, 409, '发送前复核必须挡住读盘期间开始的 logout');
+    assert.equal(result.json().error.code, 'logout_in_flight');
+    assert.equal(result.json().summary, undefined);
+    releaseLogout();
+    await logoutPromise;
+});
+
 test('two overlapping logouts keep the window closed until the last one finishes', async () => {
     const binding = mutableBinding({
         loginCredential: 'cred_a', key: 'k', username: 'alice', authGeneration: GEN_A,

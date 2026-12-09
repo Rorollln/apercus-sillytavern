@@ -1704,7 +1704,16 @@ function createCore(deps) {
             }
             // 读盘是最后一次 await；发响应前再核一次，闭合「读盘期间开始 logout」
             // 这个窗口（设计稿 §5.4 要求查至发送前）。
-            if (isLogoutInFlight(root) || epochFor(root) !== requestEpoch) {
+            //
+            // logout 必须单独报 logout_in_flight：它一开始就 bump 世代但清盘要
+            // 等本锁，期间 /status 仍可能报同一代际的 authorized。若这里报
+            // binding_changed，UI 会把「可被 /status 确认解除」的冲突当普通重绑，
+            // 冲突解除后旧绑定（远端撤销尚未完成）的钱包数字又能回退展示。
+            if (isLogoutInFlight(root)) {
+                sendError(res, new GatewayError(409, 'logout_in_flight', MESSAGE_LOGOUT_IN_FLIGHT));
+                return;
+            }
+            if (epochFor(root) !== requestEpoch) {
                 sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
                 return;
             }

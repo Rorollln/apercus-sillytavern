@@ -85,6 +85,15 @@ const state = {
     summaryGeneration: '',
     summaryError: null,
     summaryPending: false,
+    // 摘要面报告绑定已变（409 binding_changed）或代际对不上时置真：此刻
+    // 本标签缓存的余额快照同样可能属于旧绑定，收起态必须停止显示任何数字，
+    // 直到下一次 /status 确认代际（或摘要面成功取回）为止。quotaConflictSeq
+    // 每次置冲突自增，在途余额响应凭它作废（即便冲突标记随后被 /status 解除）。
+    quotaBindingConflict: false,
+    quotaConflictSeq: 0,
+    // 摘要在 409 logout_in_flight 时置真：退出流程还在撤远程凭据，同代际的
+    // authorized /status 不能解除该冲突，必须等绑定变化或摘要面成功取回。
+    quotaConflictHoldStatus: false,
 };
 
 // 连接按钮旁的用户披露（规格：30 天有效期 + 门户断开指引）。
@@ -300,18 +309,42 @@ function buildPanel() {
     });
     const modelsNote = h('p', 'ag-note', '登录后可用。');
 
-    const balanceTitle = h('h5', 'ag-section-title', '额度（只读快照）');
-    const balanceList = h('div', 'ag-list');
-    const balanceNote = h('p', 'ag-note');
+    // 额度区：收起时只给「当前剩余额度」一个数，展开后才露出明细。摘要优先
+    // （通行证是账权权威）；旧钱包快照在摘要可用时整组隐藏，避免两套数字并排。
+    const quotaTitle = h('h5', 'ag-section-title', '额度');
+    const quotaDetails = document.createElement('details');
+    quotaDetails.className = 'ag-quota';
+    quotaDetails.open = false;
+    const quotaSummary = document.createElement('summary');
+    quotaSummary.className = 'ag-quota-summary';
+    const quotaPreviewLabel = h('span', 'ag-quota-label', '当前剩余额度');
+    const quotaPreviewValue = h('span', 'ag-quota-value', '—');
+    quotaPreviewValue.id = 'apercus_gateway_quota_preview';
+    const quotaHint = h('span', 'ag-quota-hint', '详情');
+    quotaSummary.append(quotaPreviewLabel, quotaPreviewValue, quotaHint);
+    const quotaBody = h('div', 'ag-quota-body');
+    quotaDetails.append(quotaSummary, quotaBody);
+    quotaDetails.addEventListener('toggle', () => {
+        quotaHint.textContent = quotaDetails.open ? '收起' : '详情';
+    });
 
     // 账户摘要区块：与余额分开，因为来源不同（通行证账户面 vs 旧钱包面），
     // 且摘要有代际守卫——未确认代际时整块隐藏，不留可能属于上一账号的数字。
     const summaryTitle = h('h5', 'ag-section-title', '账户摘要（通行证）');
     const summaryList = h('div', 'ag-list');
     const summaryNote = h('p', 'ag-note');
-    const summaryBlock = h('div', 'ag-summary-block');
+    const summaryBlock = h('div', 'ag-summary-block ag-quota-group');
     summaryBlock.hidden = true;
     summaryBlock.append(summaryTitle, summaryList, summaryNote);
+
+    // 旧钱包快照（只在摘要不可用时作为降级明细显示）。
+    const balanceTitle = h('h5', 'ag-section-title', '旧钱包快照（只读）');
+    const balanceList = h('div', 'ag-list');
+    const balanceNote = h('p', 'ag-note');
+    const balanceGroup = h('div', 'ag-quota-group');
+    balanceGroup.append(balanceTitle, balanceList, balanceNote);
+
+    quotaBody.append(summaryBlock, balanceGroup);
 
     const meterTitle = h('h5', 'ag-section-title', '上下文用量（估算）');
     const meterLine = h('p', 'ag-meter', '登录后可用。');
@@ -339,10 +372,8 @@ function buildPanel() {
         modelsTitle,
         modelsNote,
         modelsList,
-        balanceTitle,
-        balanceNote,
-        balanceList,
-        summaryBlock,
+        quotaTitle,
+        quotaDetails,
         meterTitle,
         meterLine,
         meterNote,
@@ -422,6 +453,11 @@ function buildPanel() {
         modelsList,
         modelsSelect,
         modelsReapply,
+        quotaDetails,
+        quotaPreviewLabel,
+        quotaPreviewValue,
+        quotaHint,
+        balanceGroup,
         balanceNote,
         balanceList,
         summaryBlock,
@@ -1163,6 +1199,8 @@ function clearAuthorizedCaches() {
     state.summary = null;
     state.summaryError = null;
     state.summaryGeneration = '';
+    state.quotaBindingConflict = false;
+    state.quotaConflictHoldStatus = false;
     // 旧世代请求的 pending 标记一并复位；旧响应返回时会因世代不符被丢弃。
     state.keysPending = false;
     state.modelsPending = false;
@@ -1211,6 +1249,9 @@ async function refreshStatus() {
 }
 
 async function refreshStatusInner(seq) {
+    // 绑定冲突只能由「冲突之后发起」的状态请求解除；请求在途中新发生的
+    // 冲突（序号变了）说明这次响应早于冲突，不能拿来解除。
+    const conflictSeq = state.quotaConflictSeq;
     const result = await request('/status');
     if (seq !== statusRequestSeq) return;
     if (!result.ok) {
@@ -1234,6 +1275,12 @@ async function refreshStatusInner(seq) {
     }
     state.status = parsed;
     state.statusError = null;
+    if (L.isAuthorized(parsed) && !state.quotaConflictHoldStatus
+        && conflictSeq === state.quotaConflictSeq) {
+        if (state.quotaBindingConflict) state.summaryError = null;
+        state.quotaBindingConflict = false;
+        state.quotaConflictHoldStatus = false;
+    }
     renderStatus();
 }
 
@@ -1332,8 +1379,14 @@ function renderStatus() {
         state.modelsPending = false;
         state.balancePending = false;
         state.summaryPending = false;
+        // 代际变了（含变空）＝绑定已重新确认：冲突标记随绑定数据一起作废。
+        state.quotaBindingConflict = false;
+        state.quotaConflictHoldStatus = false;
         summaryGenerationChanged = true;
     }
+    // 注意：这里不解除绑定冲突。renderStatus 也会被酒馆 onlineStatus 事件用
+    // 缓存的 status 直接调用，那种重绘不代表服务端重新确认过绑定。解除只发生
+    // 在「冲突之后发起的 /status 响应」或摘要面成功取回时。
     // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
     // 酒馆侧连接。服务端固定 unknown，UI 在 ctx.onlineStatus 可用时读取 ST
     // 自身三态（connected/disconnected/unknown）；不可用则不显示“已连接”。
@@ -1988,6 +2041,9 @@ async function refreshBalance() {
     setQueryButtonsDisabled(false);
     els.balanceNote.textContent = '正在读取额度…';
     const generation = state.authGeneration;
+    // 冲突发生前发出的请求在落地时要作废；否则冲突标记被时间差解除后，
+    // 旧绑定的余额会经收起态重新露出来。
+    const conflictSeq = state.quotaConflictSeq;
     const result = await request('/balance');
     if (generation !== state.authGeneration) return;
     state.balancePending = false;
@@ -1996,9 +2052,16 @@ async function refreshBalance() {
     if (!result.ok) {
         state.balance = null;
         if (isLoginInvalidResult(result)) {
-            state.balanceError = '登录已失效';
-            renderBalance();
+            markQuotaBindingConflict();
+            renderAccountSummary();
             reportLoginInvalid((message) => { els.balanceNote.textContent = message; });
+            return;
+        }
+        // 查询面 409 同样表示登录/绑定已变：旧摘要与余额都不能继续展示。
+        if (result.status === 409) {
+            markQuotaBindingConflict();
+            renderAccountSummary();
+            void refreshStatus();
             return;
         }
         // 获取失败显示「暂时无法获取」：不显示为零，也不影响登录态。
@@ -2016,6 +2079,15 @@ async function refreshBalance() {
     if (!parsed.ok) {
         state.balance = null;
         state.balanceError = `额度响应不符合契约（${parsed.reason}）`;
+        renderBalance();
+        return;
+    }
+    // 摘要面报过绑定冲突，或这条请求发出后发生过冲突：这次余额响应即便
+    // 成功也不接收，等 /status 确认代际后再取——否则旧绑定的数字会经收起态
+    // 重新露出来。
+    if (state.quotaBindingConflict || conflictSeq !== state.quotaConflictSeq) {
+        state.balance = null;
+        state.balanceError = null;
         renderBalance();
         return;
     }
@@ -2041,6 +2113,9 @@ async function refreshAccountSummary() {
     setQueryButtonsDisabled(false);
     const requestGeneration = statusGeneration;
     const generation = state.authGeneration;
+    // 请求发出后若发生过绑定冲突，这次响应（无论成功或失败）都不再采信；
+    // 否则一个早于冲突的 A 代际 200 会借三路全等把旧金额重新画出来。
+    const conflictSeq = state.quotaConflictSeq;
     const result = await request('/account-summary');
     // 世代守卫必须先于复位 pending：换号时旧请求若先清 pending，新绑定同时
     // 发起的请求就失去了「已有在途」标记，手动刷新能再起一次，两次响应可能
@@ -2048,17 +2123,34 @@ async function refreshAccountSummary() {
     if (generation !== state.authGeneration) return;
     state.summaryPending = false;
     setQueryButtonsDisabled(!L.isAuthorized(state.status));
+    if (conflictSeq !== state.quotaConflictSeq) {
+        renderAccountSummary();
+        return;
+    }
 
     if (!result.ok) {
         state.summary = null;
         if (isLoginInvalidResult(result)) {
             state.summaryError = '登录已失效';
+            markQuotaBindingConflict();
             renderAccountSummary();
             reportLoginInvalid((message) => { els.summaryNote.textContent = message; });
             return;
         }
         // 403/503 是契约里的两条降级臂，文案分开；其余折叠为通用不可用。
         state.summaryError = describeSummaryError(result);
+        // 摘要面回 409 意味着本标签的登录/绑定已不可信（binding_changed /
+        // not_connected / logout_in_flight）：旧钱包快照同样作废，并立刻重查
+        // /status，不能拿旧绑定的数字做回退。
+        if (result.status === 409) {
+            const code = result.json && result.json.error && result.json.error.code;
+            // 退出流程尚未撤完远程凭据：同代际的 authorized /status 也不能
+            // 解除该冲突，必须等绑定变化或摘要面重新取回成功。
+            markQuotaBindingConflict(code === 'logout_in_flight');
+            renderAccountSummary();
+            void refreshStatus();
+            return;
+        }
         renderAccountSummary();
         return;
     }
@@ -2080,11 +2172,15 @@ async function refreshAccountSummary() {
     if (!L.summaryGenerationMatches(parsed.value.generation, state.summaryGeneration, requestGeneration)) {
         state.summary = null;
         state.summaryError = null;
+        // 响应代际与本标签确认的不一致：这次摘要不可信，旧钱包缓存同样不可信。
+        markQuotaBindingConflict();
         renderAccountSummary();
         return;
     }
     state.summary = parsed.value;
     state.summaryError = null;
+    state.quotaBindingConflict = false;
+    state.quotaConflictHoldStatus = false;
     renderAccountSummary();
 }
 
@@ -2107,8 +2203,67 @@ function describeSummaryError(result) {
     return describeError(result, '额度请求失败');
 }
 
+// 摘要面判定本标签的绑定已不可信（409 或代际不符）：旧钱包快照一并作废。
+// quotaConflictSeq 自增，使冲突发生前发出的在途余额响应在落地时被丢弃——
+// 即使冲突标记随后被一次新的 /status 解除，旧响应也不能借机回填预览。
+function markQuotaBindingConflict(holdStatus = false) {
+    state.quotaBindingConflict = true;
+    state.quotaConflictSeq += 1;
+    state.quotaConflictHoldStatus = state.quotaConflictHoldStatus || holdStatus === true;
+    state.balance = null;
+    state.balanceError = null;
+    // 摘要同属这条绑定；留 summaryError 给调用方写降级文案。
+    state.summary = null;
+}
+
+// 收起态只显示一个数：摘要的 total_remaining 是账权权威；摘要不可用时才回退
+// 旧钱包。摘要可用时隐藏旧钱包快照组——两套数字并排会让人误读哪个才可用。
+function quotaPreviewShowsLegacyWeekly() {
+    return L.isAuthorized(state.status)
+        && !state.quotaBindingConflict
+        && state.summary === null
+        && state.balance !== null
+        && state.balance.wallet_stale !== true
+        && state.balance.needs_refresh !== true;
+}
+
+function renderQuotaPreview() {
+    if (!els) return;
+    let label = '当前剩余额度';
+    let value = '—';
+    let stateClass = '';
+    if (!L.isAuthorized(state.status)) {
+        value = '登录后可用';
+    } else if (state.quotaBindingConflict) {
+        // 绑定冲突未确认前不画任何数字（含旧钱包回退）。
+        value = '暂不可用';
+        stateClass = ' ag-quota-warn';
+    } else if (state.summary !== null) {
+        const formatted = L.formatMicroAmount(state.summary.summary.total_remaining);
+        value = formatted === null ? '未知' : formatted;
+    } else if (quotaPreviewShowsLegacyWeekly()) {
+        label = '本周剩余';
+        value = state.balance.weekly_quota_remaining;
+    } else if (state.summaryError || state.balanceError
+        || (state.balance && state.balance.needs_refresh === true)) {
+        value = '暂不可用';
+        stateClass = ' ag-quota-warn';
+    } else if (state.balance) {
+        value = '请到门户查看';
+    } else {
+        value = '尚未加载';
+    }
+    els.quotaPreviewLabel.textContent = label;
+    els.quotaPreviewValue.textContent = value;
+    els.quotaPreviewValue.className = `ag-quota-value${stateClass}`;
+    els.balanceGroup.hidden = state.summary !== null;
+}
+
 function renderAccountSummary() {
     if (!els) return;
+    // 摘要状态变化会切换降级分组与收起态口径：旧钱包明细必须按当前状态
+    // 一起重建，否则绑定冲突清空余额后，展开仍会看到上一次渲染的旧行。
+    renderBalance();
     clear(els.summaryList);
     const authorized = L.isAuthorized(state.status);
     // 代际未知或未授权：整块隐藏。这是「不展示可能属于别人的数字」的硬线——
@@ -2140,6 +2295,8 @@ function renderAccountSummary() {
     els.summaryBlock.hidden = false;
     const { rows } = L.accountSummaryRows(state.summary.summary);
     for (const row of rows) {
+        // 总剩余已在收起态的大字里；明细不再重复同一笔数字。
+        if (row.key === 'total_remaining') continue;
         const line = document.createElement('div');
         line.className = 'ag-kv';
         const label = document.createElement('span');
@@ -2165,6 +2322,7 @@ function formatObservedAt(seconds) {
 
 function renderBalance() {
     if (!els) return;
+    renderQuotaPreview();
     clear(els.balanceList);
     if (!L.isAuthorized(state.status)) {
         els.balanceNote.textContent = '登录后可用。';
@@ -2186,6 +2344,8 @@ function renderBalance() {
     }
     const view = L.balanceRows(state.balance);
     for (const row of view.rows) {
+        // 本周剩余已在收起态大字里；明细不再重复同一笔数字。
+        if (row.key === 'weekly_quota_remaining' && quotaPreviewShowsLegacyWeekly()) continue;
         const line = h('div', 'ag-balance-row');
         line.append(h('span', 'ag-balance-label', row.label), h('span', 'ag-balance-value', row.value));
         els.balanceList.append(line);
