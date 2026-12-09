@@ -65,6 +65,11 @@ const state = {
     connectPollTimer: null,
     connectStatus: null,
     connectError: null,
+    // 错误来源：'connect'（可被后续确认的授权态清除）/ 'logout'（自有生命周期）。
+    connectErrorKind: null,
+    // 当前这条错误的编号（connectErrorSeq 的副本）。/status 只在发起时已
+    // 看到同一条错误时才允许清除它。
+    connectErrorSeq: 0,
     // G7：授权态下的周期 /status 刷新（触发服务端 1h 机会式探活/续期）。
     statusRefreshTimer: null,
     // 当前定时器用的周期（展开期 60s / 收起 60min）；变化时重建 interval。
@@ -149,6 +154,11 @@ let evaluateSeq = 0;
 // H4：/status 响应序号；只接受最新一次请求的结果，避免旧账号的迟到状态
 // 覆盖新账号（账号切换判定本身来自 /status）。
 let statusRequestSeq = 0;
+// 连接类错误的编号：每次写入一条新的连接错误时递增并记在 state 上。
+// /status 在**发起时**采样它，只有「发起时已经看到当前这条错误」的响应才
+// 有权清除——失败之前就在途的那次刷新拿到的 authorized 描述的是失败前的
+// 服务端状态，它晚到一步会把刚显示的失败提示擦掉，用户以为连接没失败。
+let connectErrorSeq = 0;
 // 最近一次 /status 的 promise：焦点回调要等「最新那一次」落定，而不是等自己
 // 发的那一次（周期刷新可能抢占它，而被抢占的那次不会更新 state.status）。
 let statusInflight = Promise.resolve();
@@ -1252,6 +1262,8 @@ async function refreshStatusInner(seq) {
     // 绑定冲突只能由「冲突之后发起」的状态请求解除；请求在途中新发生的
     // 冲突（序号变了）说明这次响应早于冲突，不能拿来解除。
     const conflictSeq = state.quotaConflictSeq;
+    // 清错资格线在发起时采集（见 connectErrorSeq）。
+    const seenErrorSeq = state.connectErrorSeq;
     const result = await request('/status');
     if (seq !== statusRequestSeq) return;
     if (!result.ok) {
@@ -1280,6 +1292,19 @@ async function refreshStatusInner(seq) {
         if (state.quotaBindingConflict) state.summaryError = null;
         state.quotaBindingConflict = false;
         state.quotaConflictHoldStatus = false;
+    }
+    // 服务端此刻确认仍在同一条授权上（无在途连接会话）：上一次失败的重新
+    // 连接已成过去，错误提示让位给正常授权态。只清连接类错误，退出的失败
+    // 提示由退出流程自己管理。
+    //
+    // 这次请求必须在失败产生之后发起：发起时已经看到当前这条错误（序号
+    // 相同）才有权清除。失败之前就在途的 /status 拿到的 authorized 描述的
+    // 是失败前的服务端状态，它晚到一步就会把刚显示的失败提示擦掉。
+    if (L.isAuthorized(parsed) && parsed.value.connect_pending !== true
+        && state.connectErrorKind === 'connect'
+        && seenErrorSeq !== 0
+        && seenErrorSeq === state.connectErrorSeq) {
+        clearConnectError();
     }
     renderStatus();
 }
@@ -1344,6 +1369,12 @@ function renderStatus() {
     // false/缺省，据此强清会抹掉用户自配的第三方 URL/模型，而那条绑定下一
     // 拍就可能被正常清掉。
     if (value.state === 'invalid' && value.reason === 'login_invalidated') {
+        // Custom 归属未确认（custom_cleared=false）＝插件 key 可能仍在
+        // api_key_custom 里：任何 URL 都可能把它发出去，所以每次看到都清。
+        // 这不是自锁——自锁的根源是服务端对「从来没有过绑定」的空信封也写
+        // 永久标记（已在 core.js 修掉）。真正的残余清理未确认时，反复清空
+        // 是 DEPLOYMENT.md 承诺的保护行为；用户重新登录或点「重试清理」退出。
+        // 已确认清干净时只清仍指向网关的 URL（幂等，不碰第三方配置）。
         void clearCustomUrlAfterLoginClear(value.custom_cleared !== true);
     }
     // H4：授权身份变化（username 变化或重新授权）→ 新的连接世代；清空旧账号
@@ -1404,6 +1435,10 @@ function renderStatus() {
     }
     els.dot.className = `ag-dot ${usable ? 'ag-dot-ok' : value.state === 'not_connected' || value.state === 'invalid' ? 'ag-dot-error' : 'ag-dot-warn'}`;
 
+    // 一次失败的重新连接之后，/status 若已重新确认同一条授权（无在途连接
+    // 会话），旧错误就不该长期盖住正常授权提示——用户会以为登录没成，反复
+    // 重点「连接」。清除动作放在 refreshStatusInner 里（拿到服务端确认后），
+    // 这里只负责显示；退出登录的失败提示有自己的生命周期，不在此清除。
     if (state.connectPending) {
         els.loginNote.textContent = '正在发起连接…';
     } else if (state.connectPolling) {
@@ -1581,6 +1616,26 @@ function setConnectNote(message) {
     els.loginNote.textContent = message;
 }
 
+// 错误与来源标记必须同生同灭：只清文本会让上一次的来源标签留到下一次
+// 失败上，`connectErrorKind` 判断随之失效。
+function clearConnectError() {
+    state.connectError = null;
+    state.connectErrorKind = null;
+    state.connectErrorSeq = 0;
+}
+
+// 写入一条连接类错误：更新编号，让在途的旧 /status 失去清除资格。
+function setConnectError(message, kind) {
+    state.connectError = message;
+    state.connectErrorKind = kind;
+    if (kind === 'connect') {
+        connectErrorSeq += 1;
+        state.connectErrorSeq = connectErrorSeq;
+    } else {
+        state.connectErrorSeq = 0;
+    }
+}
+
 function hideConnectLink() {
     if (!els || !els.connectLink) return;
     els.connectLink.hidden = true;
@@ -1613,7 +1668,7 @@ async function doConnect() {
     stopConnectPolling();
     hideConnectLink();
     state.connectPending = true;
-    state.connectError = null;
+    clearConnectError();
     state.connectStatus = null;
     state.connectFallback = false;
     renderStatus();
@@ -1633,7 +1688,7 @@ async function doConnect() {
     state.connectPending = false;
     if (!result.ok) {
         closeConnectWindow(authWindow);
-        state.connectError = describeError(result, '连接请求失败');
+        setConnectError(describeError(result, '连接请求失败'), 'connect');
         renderStatus();
         setConnectNote(`连接失败：${state.connectError}`);
         return;
@@ -1641,14 +1696,14 @@ async function doConnect() {
     const payload = isPlainObj(result.json) ? result.json : null;
     if (!payload || typeof payload.status !== 'string' || typeof payload.authorize_url !== 'string') {
         closeConnectWindow(authWindow);
-        state.connectError = '连接响应不符合契约';
+        setConnectError('连接响应不符合契约', 'connect');
         renderStatus();
         setConnectNote('连接失败：网关返回了无法识别的响应。');
         return;
     }
     if (!L.isGatewayAuthorizeUrl(payload.authorize_url)) {
         closeConnectWindow(authWindow);
-        state.connectError = '授权页地址不在白名单域';
+        setConnectError('授权页地址不在白名单域', 'connect');
         renderStatus();
         setConnectNote('已拒绝打开非白名单授权页地址；请稍后重试或联系网关管理员。');
         return;
@@ -1710,7 +1765,7 @@ async function pollConnectOnceInner() {
         hideConnectLink();
         state.connectFallback = false;
         state.connectPending = false;
-        state.connectError = null;
+        clearConnectError();
         // I2：approved 成功（服务端已写新信封）→ 旧的同 URL 清理节流窗口作废。
         resetCustomCleanupThrottle();
         setConnectNote(parsed.value.username
@@ -1727,7 +1782,7 @@ async function pollConnectOnceInner() {
         stopConnectPolling();
         hideConnectLink();
         state.connectFallback = false;
-        state.connectError = '连接未完成或已失效';
+        setConnectError('连接未完成或已失效', 'connect');
         setConnectNote('连接未完成或已失效，请重新点击“连接 Apercus”。');
         await refreshStatus();
         return;
@@ -1743,14 +1798,14 @@ async function doLogout() {
     // G7：退出期间不再周期刷新（请求完成后的 renderStatus 会按新状态重建）。
     stopStatusRefresh();
     state.connectPending = true;
-    state.connectError = null;
+    clearConnectError();
     renderStatus();
     const result = await request('/logout', { method: 'POST', body: '{}' });
     state.connectPending = false;
     state.connectStatus = null;
     if (!result.ok) {
         const error = errorFrom(result, '退出登录请求失败');
-        state.connectError = describeError(result, '退出登录请求失败');
+        setConnectError(describeError(result, '退出登录请求失败'), 'logout');
         await refreshStatus();
         if (error.code === 'logout_local_clear_failed') {
             // 本地清理失败：服务端已保留失效标记，/status 不得再显示 authorized；
@@ -1769,7 +1824,7 @@ async function doLogout() {
     const localCleared = !!payload && payload.local_cleared === true;
     if (!localCleared) {
         // 200 却没报告本地清干净：按 fail-closed 当失败提示，不显示“已退出”。
-        state.connectError = '响应未确认本地清理';
+        setConnectError('响应未确认本地清理', 'logout');
         await refreshStatus();
         setConnectNote('退出登录状态未确认：请重试，或到门户“退出所有酒馆插件”兜底。');
         return;
@@ -1816,6 +1871,25 @@ function reportLoginInvalid(messageSetter) {
     void refreshStatus();
 }
 
+// 查询面响应附带「服务端读取时的账号代际」。与本标签 /status 已确认的代际
+// 不一致＝这条数据属于另一条绑定：多标签里另一标签完成重绑后，本标签仍停在
+// 旧授权态，手动刷新会把新账号的 Key/模型/额度画在旧身份下。
+//
+// 三种情形分开：
+//   - 响应不带代际（老服务端）：无法判定，退回既有的世代计数守卫；
+//   - 本标签确认的代际为空（老信封回填暂时失败）：此刻没有可比对的锚，
+//     带代际的响应同样不可信——不渲染，先让 /status 去补代际；
+//   - 双方都有值：必须相等。
+function queryGenerationStale(payload) {
+    const generation = isPlainObj(payload) && typeof payload.auth_generation === 'string'
+        ? payload.auth_generation
+        : '';
+    if (generation === '') return false;
+    const confirmed = state.summaryGeneration;
+    if (confirmed === '') return true;
+    return generation !== confirmed;
+}
+
 async function refreshKeys() {
     if (!els || state.keysPending) return;
     if (!L.isAuthorized(state.status)) {
@@ -1848,6 +1922,13 @@ async function refreshKeys() {
         state.keys = null;
         state.keysError = 'Key 列表响应不是 JSON';
         renderKeys();
+        return;
+    }
+    if (queryGenerationStale(result.json)) {
+        state.keys = null;
+        state.keysError = null;
+        renderKeys();
+        void refreshStatus();
         return;
     }
     const parsed = L.keyListView(result.json);
@@ -1934,6 +2015,13 @@ async function refreshModels() {
         state.models = null;
         state.modelsError = '模型目录响应不是 JSON';
         renderModels();
+        return;
+    }
+    if (queryGenerationStale(result.json)) {
+        state.models = null;
+        state.modelsError = null;
+        renderModels();
+        void refreshStatus();
         return;
     }
     const parsed = L.classifyModelChoices(result.json);
@@ -2073,6 +2161,14 @@ async function refreshBalance() {
         state.balance = null;
         state.balanceError = '额度响应不是 JSON';
         renderBalance();
+        return;
+    }
+    if (queryGenerationStale(result.json)) {
+        state.balance = null;
+        state.balanceError = null;
+        markQuotaBindingConflict();
+        renderAccountSummary();
+        void refreshStatus();
         return;
     }
     const parsed = L.parseBalance(result.json);

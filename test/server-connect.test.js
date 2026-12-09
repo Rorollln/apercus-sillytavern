@@ -383,7 +383,7 @@ test('connect status throttles gateway polling to >=5s and reports connecting/pe
     assert.equal(first.json().status, 'connecting');
     assert.equal(h.gateway.calls.poll.length, 0);
 
-    h.tick(5000);
+    h.tick(5500);
     const second = await call(h.core.handlers.connectStatus, statusReq());
     assert.equal(second.json().status, 'pending');
     assert.equal(h.gateway.calls.poll.length, 1);
@@ -409,9 +409,9 @@ test('approved connect writes the envelope and reports authorized with username 
     });
     const h = buildCore({ gateway });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     assert.equal((await call(h.core.handlers.connectStatus, statusReq())).json().status, 'pending');
-    h.tick(5000);
+    h.tick(5500);
     const authorized = await call(h.core.handlers.connectStatus, statusReq());
     assert.equal(authorized.statusCode, 200);
     assert.deepEqual(authorized.json(), { status: 'authorized', username: 'alice' });
@@ -424,7 +424,7 @@ test('approved connect writes the envelope and reports authorized with username 
     });
 
     // 会话已清：后续 status 从密钥库记录回答，不再打网关。
-    h.tick(5000);
+    h.tick(5500);
     const after = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(after.json(), { status: 'authorized', username: 'alice' });
     assert.equal(h.gateway.calls.poll.length, 2);
@@ -443,7 +443,7 @@ test('approved with storage failure stays pending, retries the write without re-
     });
     const h = buildCore({ gateway, failWrites: 1 });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const pending = await call(h.core.handlers.connectStatus, statusReq());
     assert.equal(pending.json().status, 'pending');
     assert.equal(h.writeCalls.length, 1);
@@ -466,7 +466,7 @@ test('approved write exceptions are fail-closed and retryable', async () => {
     });
     const h = buildCore({ gateway, writeThrows: true });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const pending = await call(h.core.handlers.connectStatus, statusReq());
     assert.equal(pending.json().status, 'pending');
     assert.equal(h.store.records.has('/u/alice'), false);
@@ -476,7 +476,7 @@ test('invalid connect (404) clears the session and surfaces invalid on status', 
     const gateway = makeGateway({ poll: () => ({ status: 'invalid' }) });
     const h = buildCore({ gateway });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const invalid = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(invalid.json(), { status: 'invalid' });
 
@@ -514,14 +514,14 @@ test('poll network failure is 502 but keeps the session for the next 5s retry', 
     });
     const h = buildCore({ gateway });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const failed = await call(h.core.handlers.connectStatus, statusReq());
     assert.equal(failed.statusCode, 502);
     assert.equal(failed.json().error.code, 'upstream_unavailable');
     assertNoStore(failed);
 
     fail = false;
-    h.tick(5000);
+    h.tick(5500);
     const retried = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(retried.json(), { status: 'pending' });
     assert.equal(h.gateway.calls.poll.length, 2);
@@ -540,7 +540,7 @@ test('users have isolated connect sessions and bindings', async () => {
     }));
     assert.notEqual(aliceConnect.json().authorize_url, bobConnect.json().authorize_url);
 
-    h.tick(5000);
+    h.tick(5500);
     const aliceStatus = await call(h.core.handlers.connectStatus, statusReq());
     const bobStatus = await call(h.core.handlers.connectStatus, statusReq({
         user: { directories: { root: '/u/bob' } },
@@ -563,7 +563,7 @@ test('logout revokes remotely and always clears both local namespaces + session'
         username: 'alice',
     });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
 
     const result = await call(h.core.handlers.logout, logoutReq());
     assert.equal(result.statusCode, 200);
@@ -626,7 +626,13 @@ test('logout still clears locally when the remote call fails or no binding exist
     assert.equal(h.clearCalls.length, 2);
 });
 
-test('logout reports custom_cleared=false when the envelope is gone but Custom entries remain', async () => {
+test('logout keeps the uncertain marker once a login-invalidation event is already on record', async () => {
+    // 这条钉的是「失效事件已落地、退出只是补一次降级清理」：标记本来就在，
+    // customUncertain 再次出现时必须保留（sticky），否则 /status 会从 invalid
+    // 翻回 not_connected，UI 不再提示残留 key 需要清理。
+    //
+    // 与另一条用例（空信封 + 无标记 → 不落标记）配对：没有既有事件时不能
+    // 凭空造一个永久标记，那才是自锁。
     const h = buildCore({
         clearResult: { envelope: true, custom: true, customUncertain: true },
     });
@@ -635,21 +641,17 @@ test('logout reports custom_cleared=false when the envelope is gone but Custom e
         key: BINDING_KEY,
         username: 'alice',
     });
-    const result = await call(h.core.handlers.logout, logoutReq());
-    assert.equal(result.statusCode, 200);
-    assert.equal(result.json().local_cleared, true);
-    assert.equal(result.json().custom_cleared, false);
+    // 先制造一次失效事件（查询面 401 清理成功，落 login_invalidated 标记）。
+    const first = await call(h.core.handlers.logout, logoutReq());
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.json().custom_cleared, false);
 
-    // 不确定性必须持久到 /status：页面刷新/其他标签也要继续要求清理。
-    const status = await call(h.core.handlers.status, {
-        method: 'GET',
-        url: '/api/plugins/apercus-gateway/status',
-        headers: { host: 'localhost:8000' },
-        user: { directories: { root: '/u/alice' } },
-    });
+    // 标记已在。第二次退出仍是归属未知 → 必须保留标记与 custom_cleared=false。
+    const second = await call(h.core.handlers.logout, logoutReq());
+    assert.equal(second.statusCode, 200);
+    const status = await call(h.core.handlers.status, statusReqV3Req());
     assert.equal(status.json().state, 'invalid');
     assert.equal(status.json().reason, 'login_invalidated');
-    assert.equal(status.json().local_cleared, true);
     assert.equal(status.json().custom_cleared, false);
 });
 
@@ -806,7 +808,7 @@ test('approved connect result is dropped when logout happens while polling (S3)'
     };
     const h = buildCore({ gateway: { client, calls: { start: [], poll: [], logout: [], meKey: [] } } });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const pendingStatus = call(h.core.handlers.connectStatus, statusReq());
     await Promise.resolve();
     await Promise.resolve();
@@ -1270,7 +1272,7 @@ test('connect and status responses never serialize secrets', async () => {
     const h = buildCore();
     const connect = await call(h.core.handlers.connect, connectReq());
     assertNoSecrets(connect.body);
-    h.tick(5000);
+    h.tick(5500);
     const pending = await call(h.core.handlers.connectStatus, statusReq());
     assertNoSecrets(pending.body);
     const status = await call(h.core.handlers.status, {
@@ -1293,7 +1295,7 @@ test('connect flow writes nothing to the console', async () => {
     try {
         const h = buildCore();
         await call(h.core.handlers.connect, connectReq());
-        h.tick(5000);
+        h.tick(5500);
         await call(h.core.handlers.connectStatus, statusReq());
         await call(h.core.handlers.status, {
             method: 'GET',
@@ -1321,7 +1323,7 @@ test('connect request invalidation only affects /connect/status, not an existing
         username: 'alice',
     });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const connectStatus = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(connectStatus.json(), { status: 'invalid' });
 
@@ -1361,7 +1363,7 @@ test('approved write failures stay pending with retry state 3 times, then invali
     });
     const h = buildCore({ gateway, failWrites: 100 });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
 
     for (let attempt = 1; attempt <= 3; attempt += 1) {
         const pending = await call(h.core.handlers.connectStatus, statusReq());
@@ -1396,7 +1398,7 @@ test('approved write failures stay pending with retry state 3 times, then invali
         username: 'alice',
     });
     await call(h2.core.handlers.connect, connectReq());
-    h2.tick(5000);
+    h2.tick(5500);
     const authorized = await call(h2.core.handlers.connectStatus, statusReq());
     assert.deepEqual(authorized.json(), { status: 'authorized', username: 'alice' });
     assert.equal(h2.store.records.get('/u/alice').key, BINDING_KEY);
@@ -1443,7 +1445,7 @@ test('a plan refresh in flight cannot land after a newer approved write (F3)', a
 
     // 新 approved 写库：信封换成 B，epoch +1。
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const approved = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(approved.json(), { status: 'authorized', username: 'alice' });
     assert.equal(h.store.records.get('/u/alice').loginCredential, LOGIN_CREDENTIAL);
@@ -1584,9 +1586,9 @@ test('G4: only a successful new approval clears login_invalidated (queries resum
 
     // 新批准写入成功是唯一清标记路径。
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     assert.equal((await call(h.core.handlers.connectStatus, statusReq())).json().status, 'pending');
-    h.tick(5000);
+    h.tick(5500);
     const approved = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(approved.json(), { status: 'authorized', username: 'alice' });
 
@@ -1822,7 +1824,7 @@ test('H10: a cancelled reconnect cannot downgrade login_invalidated (G4 stays en
     // 重连发起后在轮询阶段取消（poll invalid）：只产生短时连接失效标记，
     // 不得把 login_invalidated 降级成可被 TTL 清掉/忽略的短标记。
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const connectStatus = await call(h.core.handlers.connectStatus, statusReq());
     assert.deepEqual(connectStatus.json(), { status: 'invalid' });
     const status = await call(h.core.handlers.status, plainStatusReq());
@@ -1847,7 +1849,7 @@ test('H11: logout during another tab\'s approved poll discards the approval (no 
     const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
     const h = buildCore({ gateway });
     await call(h.core.handlers.connect, connectReq());
-    h.tick(5000);
+    h.tick(5500);
     const pollPromise = call(h.core.handlers.connectStatus, statusReq());
     await flush();
     assert.equal(typeof resolvePoll, 'function', 'poll is in flight');
@@ -1892,4 +1894,168 @@ test('H12: a gateway 401 on logout counts as already revoked (no "remote still v
         custom_cleared: true,
     });
     assert.equal(h.store.records.has('/u/alice'), false);
+});
+
+// ===== P2/P3 审计回归（PR #3 审核）=====
+
+test('query responses carry the binding generation so a stale tab can reject them', async () => {
+    const h = buildCore();
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL,
+        key: BINDING_KEY,
+        username: 'alice',
+        authGeneration: 'a'.repeat(32),
+    });
+    const keys = await call(h.core.handlers.keys, statusReqV3Req());
+    assert.equal(keys.statusCode, 200);
+    assert.equal(keys.json().auth_generation, 'a'.repeat(32));
+
+    // 老信封没有代际：不外发空串（UI 用「非空」判定可比对性）。
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL,
+        key: BINDING_KEY,
+        username: 'alice',
+    });
+    const legacy = await call(h.core.handlers.keys, statusReqV3Req());
+    assert.equal(legacy.statusCode, 200);
+    assert.equal(Object.hasOwn(legacy.json(), 'auth_generation'), false);
+});
+
+test('logout without any binding does not leave a permanent invalid marker', async () => {
+    // 空信封 + Custom 归属未知：旧实现写 untilMs=Infinity 的 login_invalidated，
+    // /status 从此永远 invalid、custom_cleared=false，UI 每次重绘都强清用户
+    // 自配的 Custom 设置。这里钉住：没有登录可退时不落持久标记。
+    const h = buildCore({
+        clearResult: { envelope: true, custom: true, customUncertain: true },
+    });
+    const logout = await call(h.core.handlers.logout, logoutReq());
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().custom_cleared, false, '本次仍如实报未确认清理');
+
+    const status = await call(h.core.handlers.status, statusReqV3Req());
+    assert.equal(status.json().state, 'not_connected', '不得停在 invalid');
+    assert.equal(Object.hasOwn(status.json(), 'local_cleared'), false);
+});
+
+test('plan 401 while a re-authorization is in flight defers instead of clearing the binding', async () => {
+    // 另一标签正在网页授权（连接会话存活）时，本标签的 /plan 刷新 key 撞上
+    // 401。旧实现当场 invalidateLogin，等于清掉即将被 approved 写入的新绑定，
+    // 并把重新授权打断成「登录已失效」。这里要求与查询面一致：延迟处置、
+    // 按冲突回答，绑定保持原样。
+    const gateway = makeGateway({ meKeyError: true });
+    // meKey 401 需要 unauthorized 标记；makeGateway 的普通 Error 不是 401，
+    // 这里用生产形态的 GatewayClientError 替身。
+    gateway.client.fetchMeKey = async () => {
+        const error = new Error('me/key unauthorized');
+        error.unauthorized = true;
+        throw error;
+    };
+    const h = buildCore({ fetchImpl: async () => ({ status: 401, body: streamOf('{}') }), gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+    await call(h.core.handlers.connect, connectReq());
+    const result = await call(h.core.handlers.plan, {
+        method: 'POST',
+        url: '/api/plugins/apercus-gateway/plan',
+        headers: { host: 'localhost:8000', origin: 'http://localhost:8000' },
+        user: { directories: { root: '/u/alice' } },
+        body: { model: 'model-a', prompt: 'prompt' },
+    });
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.json().error.code, 'not_connected');
+    assert.equal(h.store.records.has('/u/alice'), true, '在途重新授权期间不得清掉当前绑定');
+    assert.equal(h.clearCalls.length, 0);
+});
+
+function unauthorizedMeKey() {
+    return async () => {
+        const error = new Error('me/key unauthorized');
+        error.unauthorized = true;
+        throw error;
+    };
+}
+
+function planReq() {
+    return {
+        method: 'POST',
+        url: '/api/plugins/apercus-gateway/plan',
+        headers: { host: 'localhost:8000', origin: 'http://localhost:8000' },
+        user: { directories: { root: '/u/alice' } },
+        body: { model: 'model-a', prompt: 'prompt' },
+    };
+}
+
+test('a cancelled re-authorization still settles the 401 that started it', async () => {
+    // 另一标签发起重新授权时 /plan 撞上 401（登记为延迟失效），随后用户
+    // 在门户取消。旧实现在 /connect 落点直接删掉那条记录：连接没换绑、
+    // 401 也丢了，/status 会把已撤销的凭据一直报成 authorized。这里要求
+    // 连接失败收尾把那条失效兑现——本地信封清掉、/status 报 invalid。
+    const gateway = makeGateway({ poll: () => ({ status: 'invalid' }) });
+    gateway.client.fetchMeKey = unauthorizedMeKey();
+    const h = buildCore({ fetchImpl: async () => ({ status: 401, body: streamOf('{}') }), gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    await call(h.core.handlers.connect, connectReq());
+    const deferred = await call(h.core.handlers.plan, planReq());
+    assert.equal(deferred.statusCode, 409);
+    assert.equal(h.store.records.has('/u/alice'), true, '登记期间不动绑定');
+
+    h.tick(5500);
+    const polled = await call(h.core.handlers.connectStatus, statusReq());
+    assert.equal(polled.json().status, 'invalid');
+    await flush(6);
+
+    assert.equal(h.store.records.has('/u/alice'), false, '连接取消后那条 401 必须兑现');
+    const status = await call(h.core.handlers.status, plainStatusReq());
+    assert.equal(status.json().state, 'invalid');
+});
+
+test('a successful re-authorization discards the deferred 401 without a stale clear', async () => {
+    // 成功换绑：approved 写库把整条绑定换掉，针对旧凭据的 401 不再有意义。
+    // 记录必须由写库路径自己作废（而不是靠落点提前删除）；既不能留下
+    // 永久失效标记，也不能把新绑定清掉。
+    const gateway = makeGateway({
+        poll: () => ({
+            status: 'approved',
+            connect: { loginCredential: 'new_login_credential', key: NEW_KEY, username: 'alice' },
+        }),
+    });
+    gateway.client.fetchMeKey = unauthorizedMeKey();
+    const h = buildCore({ fetchImpl: async () => ({ status: 401, body: streamOf('{}') }), gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    await call(h.core.handlers.connect, connectReq());
+    await call(h.core.handlers.plan, planReq());
+    h.tick(5500);
+    const approved = await call(h.core.handlers.connectStatus, statusReq());
+    assert.equal(approved.json().status, 'authorized');
+    await flush(6);
+
+    assert.equal(h.store.records.get('/u/alice').loginCredential, 'new_login_credential',
+        '新绑定必须保留');
+    const status = await call(h.core.handlers.status, plainStatusReq());
+    assert.equal(status.json().state, 'authorized', '旧凭据的 401 不得污染新绑定');
+});
+
+test('status never reports authorized while a deferred 401 waits on a live session', async () => {
+    // 会话在途、那条 401 尚未兑现：信封还是旧的，但不能再展示成已授权，
+    // 否则 UI 会在等待期间重新拉查询面、用户以为已经登上。
+    const gateway = makeGateway();
+    gateway.client.fetchMeKey = unauthorizedMeKey();
+    const h = buildCore({ fetchImpl: async () => ({ status: 401, body: streamOf('{}') }), gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    await call(h.core.handlers.connect, connectReq());
+    const deferred = await call(h.core.handlers.plan, planReq());
+    assert.equal(deferred.statusCode, 409);
+    const status = await call(h.core.handlers.status, plainStatusReq());
+    assert.equal(status.json().state, 'invalid');
+    assert.equal(status.json().reason, 'login_invalid_pending');
 });

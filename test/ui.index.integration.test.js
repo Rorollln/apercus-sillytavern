@@ -2669,12 +2669,16 @@ test('W10: login_invalidated clears Custom settings based on custom_cleared and 
     assert.equal(ctx.chatCompletionSettings.custom_url, '');
     assert.equal(ctx.chatCompletionSettings.custom_model, '');
 
-    // Custom 清理未确认时，即使 source 不是 custom 也强制清空 URL。
+    // 归属未确认期间，即使 source 不是 custom、即使用户重新填了第三方 URL，
+    // 也必须再次清空：插件 key 可能仍在 Custom 源里，任何 URL 都可能把它发
+    // 出去。这是 DEPLOYMENT.md 承诺的保护行为，不是自锁——服务端已不再对
+    // 「从来没有过绑定」的空信封写永久标记。
     ctx.chatCompletionSettings.chat_completion_source = 'openai';
     ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
     await mod.refreshStatus();
     await settle();
-    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_url, '',
+        '归属未确认时必须继续清空（残余 key 可与任何 URL 配对）');
 });
 
 test('W10c: a login-invalid apply response refreshes status and clears the gateway Custom URL', async () => {
@@ -3206,4 +3210,128 @@ test('logout_in_flight keeps the fallback blocked across a same-generation autho
     assert.equal(mod.state.quotaBindingConflict, false);
     assert.equal(mod.state.quotaConflictHoldStatus, false);
     assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+});
+
+test('query responses carrying another generation never render in the stale tab', async () => {
+    // 多标签：另一标签完成重绑（同名账号，username 不变），本标签还没刷新
+    // /status。手动刷新 /keys、/models、/balance 时服务端按新绑定回答——响应
+    // 里的 auth_generation 就是发现路径。不比对就会把新账号的 Key、模型、
+    // 额度画在旧身份下。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await mod.refreshKeys();
+    await settle();
+    assert.ok(textOf(mod.els.keysList).includes('默认 key'), '基线：同代际正常渲染');
+
+    // 服务端按 B 代际回答（本标签仍停在 A）。
+    queryFixtures.keys = {
+        ...queryFixtures.keys,
+        auth_generation: TEST_GENERATION_B,
+        keys: [{ id: 'other', name: '另一个账号的 key', masked: '****bbbb', status: 'enabled' }],
+    };
+    await mod.refreshKeys();
+    await settle();
+    assert.equal(mod.state.keys, null, '代际不符的 Key 列表必须丢弃');
+    assert.equal(textOf(mod.els.keysList).includes('另一个账号的 key'), false,
+        '不得把新绑定的 Key 画在旧身份下');
+
+    queryFixtures.models = {
+        ...queryFixtures.models,
+        auth_generation: TEST_GENERATION_B,
+        items: [{ name: 'other-model', protocol_faces: ['chat'] }],
+    };
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.models, null, '代际不符的模型目录必须丢弃');
+
+    queryFixtures.balance = { ...queryFixtures.balance, auth_generation: TEST_GENERATION_B };
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.balance, null, '代际不符的额度必须丢弃');
+    // 冲突随后由「冲突之后发起」的 /status 正常解除（它确认的仍是 A 代际），
+    // 但被丢弃的 B 代际数字不得回填：预览停在未加载。
+    await settle();
+    assert.equal(mod.state.balance, null, 'B 代际的额度不得回填');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '尚未加载',
+        '不得把新绑定的额度画出来（实得 ' + JSON.stringify(mod.els.quotaPreviewValue.textContent) + '）');
+});
+
+test('a failed re-authorization note yields to a confirmed authorized status', async () => {
+    // 一次失败的重新连接之后，/status 确认仍在原授权上（无在途连接会话）。
+    // 旧错误继续显示会让用户以为登录没成，反复重点「连接」。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.connectStatus = 500;
+    queryFixtures.connect = { error: { code: 'upstream_unavailable', message: '网关暂时不可用' } };
+    await mod.refreshStatus();
+    await mod.doConnect();
+    await settle();
+    assert.ok(mod.state.connectError && mod.state.connectError.includes('网关暂时不可用'), '失败提示先出现');
+
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.state.connectError, null, '已确认授权态后旧错误必须让位');
+    assert.ok(mod.els.loginNote.textContent.includes('已授权'),
+        '登录提示恢复为授权态（实得 ' + JSON.stringify(mod.els.loginNote.textContent) + '）');
+});
+test('a status request already in flight when a connect fails cannot clear the error', async () => {
+    // 刷新在失败之前发出：它拿到的 authorized 是服务端失败前的状态。
+    // 让它回来时擦掉刚显示的失败提示，用户会以为这次连接没失败。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.connectStatus = 500;
+    queryFixtures.connect = { error: { code: 'upstream_unavailable', message: '网关暂时不可用' } };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.statusDeferred = [{ promise: gate.promise, value: statusPayload() }];
+    const early = mod.refreshStatus();
+    await mod.doConnect();
+    await settle();
+    assert.ok(mod.state.connectError && mod.state.connectError.includes('网关暂时不可用'), '失败提示先出现');
+
+    gate.resolve();
+    await early;
+    await settle();
+    assert.equal(mod.state.connectErrorKind, 'connect');
+    assert.ok(mod.state.connectError && mod.state.connectError.includes('网关暂时不可用'),
+        '早于失败发出的 /status 不得清除失败提示');
+    assert.equal(mod.els.loginNote.textContent.includes('网关暂时不可用'), true,
+        '提示行仍显示本次失败（实得 ' + JSON.stringify(mod.els.loginNote.textContent) + '）');
+
+    // 失败之后重新发起的 /status 才有资格清除。
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.state.connectError, null);
+});
+
+test('a query response is not trusted while the confirmed generation is still unknown', async () => {
+    // 老信封回填代际暂时失败的窗口里，/status 不带 auth_generation。此时带
+    // 代际的查询响应没有可比对的锚：可能属于另一条绑定（另一标签刚重绑）。
+    // 不渲染，等 /status 补上代际再取。
+    resetAll();
+    const legacyStatus = statusPayload();
+    delete legacyStatus.auth_generation;
+    queryFixtures.status = legacyStatus;
+    queryFixtures.keys = {
+        ...queryFixtures.keys,
+        auth_generation: TEST_GENERATION_A,
+        keys: [{ id: 'other', name: '无法确认归属的 key', masked: '****uNk1', status: 'enabled' }],
+    };
+    await mod.refreshStatus();
+    await mod.refreshKeys();
+    await settle();
+    assert.equal(mod.state.keys, null, '确认代际未知时不得渲染带代际的数据');
+    assert.equal(textOf(mod.els.keysList).includes('无法确认归属的 key'), false);
+
+    // 代际补上后可正常取数。
+    queryFixtures.status = statusPayload();
+    queryFixtures.keys = {
+        keys: [{ id: 'default', name: '默认 key', masked: '****7x2a', status: 'enabled' }],
+        auth_generation: TEST_GENERATION_A,
+    };
+    await mod.refreshStatus();
+    await mod.refreshKeys();
+    await settle();
+    assert.ok(textOf(mod.els.keysList).includes('默认 key'));
 });

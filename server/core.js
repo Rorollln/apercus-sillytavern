@@ -61,8 +61,9 @@ const APPROVED_WRITE_MAX_ATTEMPTS = 4;
 // 从 APERCUS_ALLOWED_HOSTS 逗号分隔注入）；插件这一层是默认 deny-by-host 的兜底，
 // ST 的 hostWhitelist 仍建议同时开启。
 const DEFAULT_ALLOWED_HOSTS = Object.freeze(['localhost', '127.0.0.1', '::1']);
-// 契约固定轮询节奏 ≥5 秒（非协商，不进响应体）；连接请求 TTL 15 分钟。
-const CONNECT_POLL_INTERVAL_MS = 5000;
+// 契约固定轮询节奏 ≥5 秒（非协商，不进响应体）；实际取 5.5 秒——恰踩网关 5 秒
+// 硬闸下限会在网络抖动下偶发 429（连接期显示「暂不可用」后自恢复）。连接请求 TTL 15 分钟。
+const CONNECT_POLL_INTERVAL_MS = 5500;
 const CONNECT_TTL_MS = 15 * 60 * 1000;
 
 const MESSAGE_STATUS = '网关 Pass 账户绑定尚未开放：网关授权与交付契约未完成，登录暂不可用。';
@@ -910,12 +911,11 @@ function createCore(deps) {
         if (typeof gatewayClient.startConnect !== 'function'
             || typeof gatewayClient.pollConnect !== 'function'
             || typeof gatewayClient.logout !== 'function'
-            || typeof gatewayClient.fetchMe !== 'function'
             || typeof gatewayClient.fetchKeys !== 'function'
             || typeof gatewayClient.fetchMeKey !== 'function'
             || typeof gatewayClient.fetchModels !== 'function'
             || typeof gatewayClient.fetchBalance !== 'function') {
-            throw new TypeError('gatewayClient must provide startConnect, pollConnect, logout, fetchMe, fetchKeys, fetchMeKey, fetchModels and fetchBalance');
+            throw new TypeError('gatewayClient must provide startConnect, pollConnect, logout, fetchKeys, fetchMeKey, fetchModels and fetchBalance');
         }
     } else {
         gatewayClient = createGatewayClient({ fetchImpl, timeoutMs: connectTimeoutMs });
@@ -1457,6 +1457,19 @@ function createCore(deps) {
         return upstreamUnavailable();
     }
 
+    // 查询面响应附带「读取这条数据时的账号代际」。凭据面本身只证明「谁在问」，
+    // 数据属于服务端当时读到的那条绑定；多标签里另一标签完成重绑后，本标签
+    // 仍以为自己处于旧授权态，会把新账号的 Key/模型/额度画在旧身份下。代际
+    // 只加在对象形态的响应上、且空值不外发（老信封与老服务端兼容）。
+    function tagQueryGeneration(payload, record) {
+        if (!isPlainObject(payload)) return payload;
+        const generation = record && typeof record.authGeneration === 'string'
+            ? record.authGeneration
+            : '';
+        if (generation === '') return payload;
+        return { ...payload, auth_generation: generation };
+    }
+
     function makeQueryHandler(load, project) {
         return async function queryHandler(req, res) {
             let directories = null;
@@ -1472,7 +1485,7 @@ function createCore(deps) {
                 requestEpoch = epochFor(directories.root);
                 takeQueryToken(directories.root, auth.credential);
                 const result = await load(auth.credential);
-                sendJson(res, 200, project(result));
+                sendJson(res, 200, tagQueryGeneration(project(result), auth.record));
             } catch (error) {
                 if (error && error.unauthorized === true && directories) {
                     // 只清与本次 401 凭据相同的当前信封；慢请求旧凭据不清新登录。
@@ -1782,6 +1795,11 @@ function createCore(deps) {
                 // 在途结算）也只挂在 invalidationClearing 上。漏掉它，清理
                 // 进行中的那笔 /status 就会用旧信封报 authorized。
                 || invalidationClearing.has(directories.root)
+                // logout 在飞：信封与代际都还没变（清盘要等锁），但这条绑定
+                // 已经不能再展示了。退出流程里的任何一次 /status 都必须按
+                // 暂态回答，否则 UI 会在退出过程中继续把旧账号报成已授权，
+                // 甚至据此重新拉一遍查询面。
+                || isLogoutInFlight(directories.root)
                 // F4：只有 login_invalidated 才压过信封；poll 404/取消这类连接
                 // 请求层面的失效只走 /connect/status。
                 || stillLoginInvalid;
@@ -1933,9 +1951,23 @@ function createCore(deps) {
             // 一个同步回合，epoch 比对已经覆盖。
             const placement = await withRootLock(root, () => {
                 if (epochFor(root) !== startEpoch) return { kind: 'epoch_changed' };
-                // 上游 start 期间新登记的延迟失效：它的结算会摘掉会话，放进去
-                // 只会被吞。按「连接未完成」失败，让用户下一次点击走干净一轮。
-                if (deferredInvalidation.has(root)) return { kind: 'invalid' };
+                // 上游 start 期间新登记的延迟失效：它的结算会在落点之后摘掉
+                // 刚装上的会话，放进去只会被吞。
+                //
+                // 但这条记录可能恰恰是重新授权的**预期产物**：另一标签的
+                // /plan 或查询面撞上旧凭据的 401（网关签发新凭据时同时撤销了
+                // 旧凭据）。把它当作失败，等于让用户点了授权却拿不到授权页，
+                // 新凭据已在网关侧签发、无法重来。落点意味着本请求即将用
+                // approved 换掉整条绑定，那条针对旧凭据的 401 不该清理当前
+                // 绑定。
+                //
+                // 但也不能作废：若这笔连接最终没换成绑定（用户取消、会话
+                // 过期、写库重试耗尽），这条失效就是真的，作废后 /status 会把
+                // 已撤销的凭据一直报成 authorized，探活缓存还能把假象维持一
+                // 小时。记录留着即可——会话在途期间 settleDeferredInvalidation
+                // 见到会话就原样返回（不兑现、不清绑定，/status 按暂态 invalid
+                // 展示）；approved 写库成功时 writeApprovedFor 自己删掉它，失败
+                // 收尾则由 settle 补判。见下方注释与 connectHandler finally。
                 const raced = connectSessionFor(root);
                 if (raced) return { kind: 'raced', session: raced };
                 const session = {
@@ -1959,7 +1991,7 @@ function createCore(deps) {
             // 占位已落定（无论哪种 kind）：现在才允许撤销在途标记，让后来的
             // 401 与 /connect 看到真实状态。
             releaseStart();
-            if (placement.kind === 'epoch_changed' || placement.kind === 'invalid') {
+            if (placement.kind === 'epoch_changed') {
                 throw notConnected();
             }
             // F4：发起新连接不再清除失效标记（旧标记留到新 approved 写库成功
@@ -2447,6 +2479,12 @@ function createCore(deps) {
             // 清理方自己删掉——等到那时再读就什么都看不到，于是对已空的信封
             // 重清一次，把一次干净成功误报成 custom_cleared=false。
             const inFlightClearing = invalidationClearing.get(root) || null;
+            // 本次退出之前这条登录是否已处在 login_invalidated 终态。有的话，
+            // 后面「空信封 + Custom 归属未知」仍要保留标记（这次只是降级清理
+            // 旗标）；没有的话，空信封＝从来没有过插件绑定，不能写永久标记。
+            const priorMarker = connectInvalidFor(root);
+            const priorLoginInvalid = priorMarker !== null
+                && priorMarker.reason === LOGIN_INVALID_REASON;
             const record = await readBindingRecordFor(directories);
             let remoteRevoked = false;
             if (record && record.loginCredential) {
@@ -2458,6 +2496,10 @@ function createCore(deps) {
                 }
             }
             let cleared = { envelope: false, custom: false };
+            // 清盘时刻的信封快照（锁内重读）：null＝那一刻本来就没有绑定。
+            // 判「要不要落永久失效标记」用它，而不是请求入口的 record——
+            // 两者之间并发的另一笔 logout/清理会把信封删掉。
+            let recordAtClear = null;
             if (clearBinding) {
                 try {
                     // 若有条登录失效清理正在跑，先等它落定：它在锁内已经
@@ -2504,8 +2546,16 @@ function createCore(deps) {
                     } else {
                         // G9：logout 清理与在手的 approved/refresh/apply 串行，
                         // 避免清理期间又写入新记录。
+                        //
+                        // 锁内再读一次信封：clearBinding 判归属用的是它自己
+                        // 看到的信封，与请求入口那次读取之间可能已有另一笔
+                        // logout/失效清理把信封删掉。用入口快照判「本来有没有
+                        // 绑定」会把这类并发退出误判成失效事件，落一个永久标记。
                         cleared = normalizeClearResult(
-                            await withRootLock(root, () => clearBinding(directories)),
+                            await withRootLock(root, async () => {
+                                recordAtClear = await readBindingRecordFor(directories);
+                                return clearBinding(directories);
+                            }),
                         );
                     }
                 } catch {
@@ -2526,16 +2576,44 @@ function createCore(deps) {
                 throw logoutLocalClearFailed();
             }
             if (cleared.customUncertain) {
-                // W10：Custom 归属无法确认。保留持久失效标记，让 /status 在
-                // 页面刷新/其他标签中也继续要求清理；响应仍报告本地已退出，
-                // 但 custom_cleared=false，UI 强制清空 Custom URL。
-                markConnectInvalid(
-                    root,
-                    Number.POSITIVE_INFINITY,
-                    LOGIN_INVALID_REASON,
-                    true,
-                    false,
-                );
+                const priorCustomCleared = priorMarker !== null
+                    && priorMarker.reason === LOGIN_INVALID_REASON
+                    && priorMarker.customCleared === true;
+                if (priorCustomCleared) {
+                    // 之前那次失效清理已确认插件自有 Custom 条目清干净了。
+                    // 此刻信封为空、只剩用户自己的条目 → 归属“未知”是伪命题：
+                    // 没有待清的东西，不能把已确认的结论降级成 custom_cleared=false
+                    // （那会让 UI 恢复「每次重绘强清用户配置」的自锁）。原样
+                    // 保留已有标记。
+                    markConnectInvalid(
+                        root,
+                        Number.POSITIVE_INFINITY,
+                        LOGIN_INVALID_REASON,
+                        true,
+                        true,
+                    );
+                } else if (priorLoginInvalid || recordAtClear !== null) {
+                    // W10：Custom 归属无法确认。保留持久失效标记，让 /status 在
+                    // 页面刷新/其他标签中也继续要求清理；响应仍报告本地已退出，
+                    // 但 custom_cleared=false，UI 强制清空 Custom URL。
+                    //
+                    // 只在「本来就有这条登录」时保留：清盘那一刻有信封，或本次
+                    // 之前已是 login_invalidated（失效事件早已落地，这次只是
+                    // 降级清理旗标）。清盘时本来就没有信封、也没有既有事件＝从来
+                    // 没有过插件绑定，此时写永久标记只会让 /status 永远停在
+                    // invalid，UI 按 custom_cleared=false 反复清空用户自己的
+                    // Custom 配置——一次退出变成永久自锁。
+                    markConnectInvalid(
+                        root,
+                        Number.POSITIVE_INFINITY,
+                        LOGIN_INVALID_REASON,
+                        true,
+                        false,
+                    );
+                } else {
+                    connectInvalid.delete(root);
+                    loginProbeAt.delete(root);
+                }
             } else {
                 connectInvalid.delete(root);
                 loginProbeAt.delete(root);
@@ -2544,7 +2622,13 @@ function createCore(deps) {
                 status: 'logged_out',
                 remote_revoked: remoteRevoked,
                 local_cleared: true,
-                custom_cleared: !cleared.customUncertain,
+                // customUncertain 且此前已确认清干净时按已清报告（见上），
+                // 与实际持久标记的旗标保持一致。
+                custom_cleared: !cleared.customUncertain || (
+                    priorMarker !== null
+                    && priorMarker.reason === LOGIN_INVALID_REASON
+                    && priorMarker.customCleared === true
+                ),
             });
         } catch (error) {
             sendError(res, error);
@@ -2703,15 +2787,39 @@ function createCore(deps) {
                     // 查询面 401 = 登录凭据失效，刷新 key 不会成功：清本地登录并
                     // 返回 409 引导重新连接（与数据面 key 401 的刷新路径区分）。
                     if (refreshError && refreshError.unauthorized === true) {
-                        const outcome = await invalidateLogin(directories, binding.loginCredential);
+                        // 处置必须与查询面一致：有在途连接时延迟清算，由连接收尾
+                        // 或下一次调用补判（当场清会作废另一标签紧接着落地的
+                        // approved）。
+                        //
+                        // connectStarting 期间也要登记：那条 401 可能是重新授权
+                        // 撤旧凭据的预期结果，不能丢——连接落点不再拒装会话，
+                        // 记录会留在原处由收尾补判（成功换绑时 writeApprovedFor
+                        // 自己删掉它，失败收尾时 settle 兑现它）。
+                        const root = directories.root;
+                        if (epochFor(root) !== planEpoch) throw bindingConflict();
+                        // 复核与清理放在同一把锁里：在途连接可能恰好在这一刻开始
+                        // （/connect 先占 connectStarting 再发上游），锁外判完再进
+                        // invalidateLogin 会把它撞掉。锁内重判 connectStarting/
+                        // connectSession 后，再决定登记延迟失效还是当场清。
+                        const outcome = await withRootLock(root, async () => {
+                            if (epochFor(root) !== planEpoch) return 'conflict';
+                            if (isLogoutInFlight(root)) return 'conflict';
+                            if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+                                deferredInvalidation.set(root, binding.loginCredential);
+                                return 'conflict';
+                            }
+                            // 已在锁内，直接调用无锁体（withRootLock 不可重入）。
+                            return invalidateLoginLocked(directories, binding.loginCredential, planEpoch);
+                        });
+                        if (outcome === 'conflict') throw bindingConflict();
                         if (outcome === 'read_failed'
-                            && epochFor(directories.root) === planEpoch
-                            && !deferredInvalidation.has(directories.root)) {
+                            && epochFor(root) === planEpoch
+                            && !deferredInvalidation.has(root)) {
                             // 复读暂时失败：既没清也没记，这条失效会凭空消失，
                             // 读盘恢复后 /status 又会把已废凭据报成 authorized。
                             // 登记给下一次收尾重判。期间重绑过就作废（这条 401
                             // 属于旧绑定），且不得覆盖当前凭据的有效记录。
-                            deferredInvalidation.set(directories.root, binding.loginCredential);
+                            deferredInvalidation.set(root, binding.loginCredential);
                         }
                         throw loginInvalid();
                     }

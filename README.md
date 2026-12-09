@@ -25,9 +25,9 @@
 
 ### 插件路由（挂载在 `/api/plugins/apercus-gateway`）
 
-`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /balance`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
+`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
 
-> 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）与 `POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
+> 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）与 `POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；查询面对象响应附 `auth_generation`（服务端读取时所用绑定的代际，空值不外发；UI 与本标签 `/status` 确认值不一致即丢弃，防多标签换号后串号展示）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
 
 ## 目录内容
 
@@ -154,7 +154,7 @@ npm run check
 
 `tools/mock-gateway/` 提供 v1.35 连接/查询/数据面的最小本地假网关，用于在**独立 SillyTavern 测试实例**里跑通真实 HTTP 链路（连接 → 授权页 → 批准 → 轮询领取 → key/模型/额度 → 模型接入 → B2 `/plan` → 退出登录）。使用方式见该目录 README。
 
-边界：mock 不是网关实现、不接收真实 key、不得用于生产或真实联调；`patch-test-instance.mjs` 只改部署副本并强制 loopback，仓库内固定 host 常量不变；测完用 `--restore` 恢复。mock 测试通过不等于真实网关验收。
+边界：mock 不是网关实现、不接收真实 key、不得用于生产或真实联调；`patch-test-instance.mjs` 只改部署副本并强制 loopback，仓库内固定 host 常量不变；测完用 `--restore` 恢复。补丁脚本写前会校验目标是插件部署目录（按 `package.json` name / `manifest.json` display_name 的 apercus 标识判定，误指 ST 根目录或别的扩展都会拒绝，不会覆盖宿主文件）、拒绝仍持有 `apercus_gateway` 真实信封的部署（扫 `<ST>/data` 下**每个** handle，`--data` 只追加不缩窄；`secrets.json` 读不了也拒绝，避免把读不到的活凭据指向 loopback）、并把原文件备份为 `*.mock-patch-backup`，`--restore` 优先写回原件。清单记录每个文件的来源（`created` / `backed-up`）；清单丢失或损坏而文件已不含生产常量时拒绝再次打补丁（否则会把 mock 内容当原件备份），恢复前要求每个文件都有有效条目且备份确为普通文件。mock 测试通过不等于真实网关验收。
 
 ## 版本与安全
 

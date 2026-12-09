@@ -644,7 +644,7 @@ test('a re-authorization in progress is not cancelled by a stale 401 (approval c
     await tick();
     // 发起重新授权，然后推进时钟让 poll 真的发生。
     await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
-    clock += 5000;
+    clock += 5500;
     // 第一次 status：轮询拿到 B，首次写库失败 → 缓存 B 并回 pending。
     const first = await call(core.handlers.connectStatus, connectStatusReq());
     assert.equal(first.json().status, 'pending');
@@ -720,7 +720,7 @@ test('a stale 401 does not abort a connect whose approval is still in flight', a
     const summaryPromise = call(core.handlers.accountSummary, summaryReq());
     await tick();
     await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
-    clock += 5000;
+    clock += 5500;
     // 让 poll 进入替身并挂住（B 尚未到达）。
     const statusPromise = call(core.handlers.connectStatus, connectStatusReq());
     await pollEnteredGate;
@@ -784,7 +784,7 @@ test('a stale 401 deferred during connect is settled once the connect fails', as
     const summaryPromise = call(core.handlers.accountSummary, summaryReq());
     await tick();
     await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
-    clock += 5000;
+    clock += 5500;
     // 连接在途时，摘要的 401 只能被延迟登记。
     releaseSummary();
     const summaryResult = await summaryPromise;
@@ -864,7 +864,7 @@ test('the login probe must not cancel a pending re-authorization', async () => {
         },
     });
     await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
-    clock += 5000;
+    clock += 5500;
     // 让 poll 进入替身并挂住。
     const statusPromise = call(core.handlers.connectStatus, connectStatusReq());
     await pollEnteredGate;
@@ -929,7 +929,7 @@ test('logout discards a deferred invalidation instead of replaying it later', as
     const summaryPromise = call(core.handlers.accountSummary, summaryReq());
     await tick();
     await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
-    clock += 5000;
+    clock += 5500;
     releaseSummary();
     await summaryPromise;
     assert.equal(clearCount, 0, '连接在途时只登记，不清理');
@@ -2247,4 +2247,50 @@ test('a duplicate connect during an unreconciled invalidation reuses the live se
         '重复点击应复用同一会话，实得 ' + dup.statusCode + ' ' + dup.body);
     assert.equal(dup.json().authorize_url, firstUrl, '必须复用同一 authorize_url');
     assert.equal(startCalls, 1, '不得重复发上游 start（实得 ' + startCalls + ' 次）');
+});
+
+test('a logout pending at /status time never answers authorized', async () => {
+    // 退出流程已开始（epoch 已 bump），但清盘还排在 root 锁后面：此刻信封
+    // 还在，/status 若按信封回答会把旧账号报成 authorized，UI 随即停止刷新
+    // 并重新拉一遍查询面。必须按暂态 invalid 回答。
+    const RECORD = {
+        loginCredential: 'cred_a', key: 'k', username: 'alice',
+        customKeys: [], authGeneration: GEN_A,
+    };
+    let releaseRemote;
+    const remoteGate = new Promise((resolve) => { releaseRemote = resolve; });
+    const core = createCore({
+        readBinding: async () => RECORD,
+        clearBinding: async () => ({ envelope: true, custom: true }),
+        fetchImpl: async (url) => {
+            if (url.endsWith('/logout')) {
+                await remoteGate;
+                return statusResponse(204);
+            }
+            return jsonResponse(validSummary());
+        },
+    });
+    const logoutPromise = call(core.handlers.logout, postReq('/api/plugins/apercus-gateway/logout'));
+    await tick();
+    const status = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    assert.equal(status.json().state, 'invalid');
+    assert.equal(status.json().reason, 'login_invalid_pending');
+    assert.equal(Object.hasOwn(status.json(), 'username'), false);
+    releaseRemote();
+    await logoutPromise;
+});
+
+test('an empty envelope logout with uncertain custom ownership leaves no permanent marker', async () => {
+    // 没登录可退 + Custom 归属未知：不能落永久 invalid（UI 会反复强清用户
+    // 配置）。响应仍如实报 custom_cleared=false。
+    const core = createCore({
+        readBinding: async () => null,
+        clearBinding: async () => ({ envelope: true, custom: true, customUncertain: true }),
+        fetchImpl: async () => statusResponse(204),
+    });
+    const logout = await call(core.handlers.logout, postReq('/api/plugins/apercus-gateway/logout'));
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().custom_cleared, false);
+    const status = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    assert.equal(status.json().state, 'not_connected');
 });

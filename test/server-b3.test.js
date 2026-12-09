@@ -615,7 +615,11 @@ test('release-custom-key does not claim cleared when the envelope is gone but Cu
     assert.equal(h.writes.customClear.length, 0);
 });
 
-test('W10: a later uncertain logout downgrades a stale custom_cleared:true marker', async () => {
+test('an uncertain logout does not downgrade a confirmed custom_cleared:true marker', async () => {
+    // 失效清理已确认插件自有 Custom 条目清干净（custom_cleared=true）。之后
+    // 一次退出看到空信封 + 用户自有条目 → 归属「未知」是伪命题：没有待清的
+    // 插件值。把它降级成 custom_cleared=false 会让 UI 恢复「每次重绘都强清
+    // 用户配置」的自锁，而这时根本不存在可清的东西。
     let clearResult = { envelope: true, custom: true };
     const h = buildCore({
         gateway: makeGateway({ modelsUnauthorized: true }),
@@ -631,10 +635,11 @@ test('W10: a later uncertain logout downgrades a stale custom_cleared:true marke
     clearResult = { envelope: true, custom: true, customUncertain: true };
     const logout = await call(h.core.handlers.logout, postReq('/logout', {}));
     assert.equal(logout.statusCode, 200);
-    assert.equal(logout.json().custom_cleared, false);
+    assert.equal(logout.json().custom_cleared, true,
+        '已确认清干净的结论不得被空信封的不确定性降级');
     const afterLogout = await call(h.core.handlers.status, getReq('/status'));
     assert.equal(afterLogout.json().state, 'invalid');
-    assert.equal(afterLogout.json().custom_cleared, false);
+    assert.equal(afterLogout.json().custom_cleared, true);
 });
 
 test('release-custom-key requires user, same-origin, and is rate-limited', async () => {

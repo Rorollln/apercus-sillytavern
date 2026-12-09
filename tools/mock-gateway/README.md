@@ -38,8 +38,8 @@
 
 ## 覆盖与边界
 
-- 覆盖：连接请求/轮询/批准/取消、单凭据查询面（`me`、`keys`、`key`、`models`、`balance`、`usage`、`logout`）、revoke-all、cap=1 撤旧、数据面 `/v1/chat/completions`（按提示词返回 sections/layers 假结果）。
+- 覆盖：连接请求/轮询/批准/取消、单凭据查询面（`me`、`keys`、`key`、`models`、`balance`、`account-summary`、`usage`、`logout`）、revoke-all、cap=1 撤旧、数据面 `/v1/chat/completions`（按提示词返回 sections/layers 假结果）。
 - 不覆盖：真实 Pass/门户会话、真实 key、真实目录/计费、C1 冻结后的字段语义、C2/C3 的并发/审计/迁移、ST 数据面生成（mock 只服务插件 `/plan`）。
 - 测试检查了 `node --test` mock 契约用例；实机结果只能证明插件在假网关下可走通，**不能替代真实网关联调**。
 - mock 只生成随机假 key 与假登录凭据，不读取 `MOCK_GATEWAY_KEY` / 不接受真实 key；不要把真实凭据放进 mock 或测试实例。
-- `patch-test-instance.mjs` 只接受 loopback `--base`（`localhost` 会规范化为 `127.0.0.1`），并拒绝把部署目标指向本仓库内部。
+- `patch-test-instance.mjs` 只接受 loopback `--base`（`localhost` 会规范化为 `127.0.0.1`），并拒绝把部署目标指向本仓库内部。写前还会校验目标是插件部署目录（缺标记文件即拒绝，误指 ST 根不会覆盖宿主文件）、拒绝仍持有 `apercus_gateway` 真实信封的部署（防止活凭据被指向 loopback），并在目标目录写入 `.mock-patch-manifest.json` 记录每个文件的来源（备份原件或补丁新建），原件备份为 `*.mock-patch-backup`；`--restore` 严格按清单还原（补丁新建的文件删除、有备份的写回），两端清单或任一备份缺失时整体拒绝而不是谎报成功。活凭据检查覆盖 `<ST>/data/*` 下所有 handle——服务端插件是全局的。

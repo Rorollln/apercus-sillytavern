@@ -61,7 +61,7 @@
 ## 7. 验收
 
 ```bash
-node --test       # 405 tests, isolated stubs/mock
+node --test       # 431 tests, isolated stubs/mock
 npm run check
 ```
 
