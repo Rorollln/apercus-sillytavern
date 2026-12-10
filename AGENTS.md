@@ -12,6 +12,7 @@
 6. **node tests**：测试使用 `node --test`，只依赖 Node 原生能力（Node >= 20），不引入 npm 运行时依赖。测试使用隔离 stub/fixture，不代表真实 Pass 或真实 SillyTavern 验收。
 7. **未批准不得生产使用**：在网关授权/交付契约通过批准前，本插件不得用于生产环境。SillyTavern 只能部署在可信本机或置于访问认证之后。
 8. **不记录虚假支持版本**：只写实际核对过的版本。当前仅对照 SillyTavern 1.17.0 源码核对，未在运行中的 ST 加载验证；不得宣称支持 1.19.0 或其他未实测版本。
+9. **记忆模块持久化边界**：摘要/状态只写 `chat_metadata.apercus_memory` / `apercus_state`；画像只写 `extension_settings.apercus_state_profile`；不写其他 ST 设置或 secret；模型调用只经插件现有连接与固定上游。
 
 ## 固定目标
 
@@ -27,7 +28,7 @@
 - `ui/`：SillyTavern UI 扩展（`manifest.json`、`index.js`、`logic.mjs`、`style.css`）。
 - `server/`：SillyTavern 服务端插件（`index.js`、`core.js`、`package.json`），路由挂载在 `/api/plugins/apercus-gateway`。
 - `test/`：`node:test` 测试。
-- 安装由用户手动完成：UI 复制到 `<ST>/data/<handle>/extensions/apercus-gateway/`；server 复制到 `<ST>/plugins/apercus-gateway/`，并由用户设置 `enableServerPlugins: true` 后重启。agent 不得修改用户的 SillyTavern 安装或配置。
+- 安装由用户手动完成：UI 复制到 `<ST>/data/<handle>/extensions/apercus-gateway/`；server 复制到 `<ST>/plugins/apercus-gateway/`，仓库 `docs/` 复制到 `<ST>/plugins/apercus-gateway/docs/`（设计中的助手 `docs_search` 只读该目录，缺失须返回 `docs_unavailable`；工具未实现前不宣称可用，见 `docs/memory-assistant.md` §3.2），并由用户设置 `enableServerPlugins: true` 后重启。agent 不得修改用户的 SillyTavern 安装或配置。
 - 本仓库根不是 UI 扩展仓库：`manifest.json` 在 `ui/` 下，不能直接用仓库根 URL 安装 UI 扩展。
 
 ## 协议声明
