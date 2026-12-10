@@ -1410,6 +1410,9 @@ function createCore(deps) {
                     // 授权撤旧凭据」的预期结果，当场清理会把紧接着落地的 approved
                     // 判成 epoch_changed 丢弃。登记为待复核，由连接收尾补判。
                     const rootNow = directories.root;
+                    // logout 在飞时它自己会清盘；探活这条 401 属于退出流程，
+                    // 当场清理会让 logout 对空信封重清，报 custom_cleared=false。
+                    if (isLogoutInFlight(rootNow)) return undefined;
                     // 迟到的探活 401 不得覆盖当前凭据的有效记录：期间可能已经
                     // 重绑过，这条 401 属于更早的绑定。
                     if (epochFor(rootNow) !== probeEpoch) return undefined;
@@ -1494,28 +1497,33 @@ function createCore(deps) {
                     // 由连接收尾补判。
                     // 登记前先核 epoch：迟到的旧 401 不得覆盖当前凭据的有效记录。
                     const rootNow = directories.root;
-                    const nowEpoch = epochFor(rootNow);
-                    if (nowEpoch !== requestEpoch) {
-                        // 这条 401 属于已经不在的绑定（期间重绑/退出过）：既不清理
-                        // 也不报「登录已失效」——后者会让 UI 把 wasAuthorized 置假、
-                        // 随后又被 /status 的 authorized 翻回，触发整批查询重发。
-                        sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
-                        return;
-                    }
-                    if (connectSessionFor(rootNow) !== null || connectStarting.has(rootNow)) {
-                        deferredInvalidation.set(rootNow, credential);
-                        // 延迟期间也不报登录失效：清理还没发生，报失效会让 UI 立刻
-                        // 清掉当前绑定并重拉，而绑定可能马上就换成新的那一条。
-                        sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
-                        return;
-                    }
-                    const outcome = await invalidateLogin(directories, credential);
-                    if (outcome === 'read_failed') {
-                        // 锁内复读暂时失败：无法判定这条 401 是否仍属于当前绑定。
-                        // 丢掉它，读盘恢复后 /status 会把一条刚收到 401 的绑定报成
-                        // authorized。登记待结算让下一次收尾重判；本次仍按冲突回答
-                        // （此刻没能证明失效已落地，不该让 UI 去清当前绑定）。
-                        deferredInvalidation.set(rootNow, credential);
+                    // 401 的副作用放进锁内重判，口径与 account-summary 的 401 臂一致：
+                    //  - logout 在飞：它自己会清盘，这里再清会撞上「信封已空、Custom
+                    //    归属无法判断」，让 logout 报 custom_cleared=false。
+                    //  - 世代已变：这条 401 属于已经不在的绑定，既不清理也不报登录
+                    //    失效，否则 UI 会把 wasAuthorized 置假、随后又被 /status 翻回，
+                    //    触发整批查询重发。
+                    //  - 连接在途：那条 401 可能是重新授权撤旧凭据的预期结果，当场
+                    //    清理会作废紧接着落地的 approved；登记待复核。
+                    //  - 复读失败：无法判定归属，登记待结算。
+                    const handled = await withRootLock(rootNow, async () => {
+                        if (isLogoutInFlight(rootNow)) return 'conflict';
+                        if (epochFor(rootNow) !== requestEpoch) return 'conflict';
+                        if (connectSessionFor(rootNow) !== null || connectStarting.has(rootNow)) {
+                            deferredInvalidation.set(rootNow, credential);
+                            return 'conflict';
+                        }
+                        const outcome = await invalidateLoginLocked(directories, credential, requestEpoch);
+                        if (outcome === 'read_failed') {
+                            deferredInvalidation.set(rootNow, credential);
+                            return 'conflict';
+                        }
+                        return outcome;
+                    });
+                    if (handled === 'conflict') {
+                        // 冲突期间不报「登录已失效」：清理还没发生或已由对方完成，
+                        // 报失效会让 UI 立刻清掉当前绑定并重拉。凭据对不上（false）
+                        // 不属于冲突，沿用原来的 not_connected。
                         sendError(res, new GatewayError(409, 'binding_changed', MESSAGE_BINDING_CHANGED));
                         return;
                     }
@@ -1775,8 +1783,9 @@ function createCore(deps) {
                     statusRecord = await readBindingRecordFor(directories);
                 });
             }
-            // 只有实际报告 authorized 时才做机会式探活。
-            if (statusRecord && !loginInvalid) {
+            // 只有实际报告 authorized 时才做机会式探活；logout 在飞时不探活，
+            // 否则探活 401 会在退出流程里触发一次清理。
+            if (statusRecord && !loginInvalid && !isLogoutInFlight(directories.root)) {
                 maybeProbeLogin(directories, statusRecord);
                 maybeRetryCustomSync(directories);
             }
@@ -2167,10 +2176,12 @@ function createCore(deps) {
                 const connectInvalid = connectInvalidFor(root);
                 // 读记录之后重判，判据与 /status 同源：这次 await 里可能新登记了
                 // 一条失效；而记录在进锁前就被删掉，结算在途时 has() 是 false；
-                // 清理走到 markConnectInvalid 之前标记也还是空的。三样都要看。
+                // 清理走到 markConnectInvalid 之前标记也还是空的。四样都要看：
+                // logout 在飞时信封与代际都还没变，但这条绑定已经不能再展示。
                 const invalidPending = deferredInvalidation.has(root)
                     || deferredSettling.has(root)
                     || invalidationClearing.has(root)
+                    || isLogoutInFlight(root)
                     || (connectInvalid !== null && connectInvalid.reason === LOGIN_INVALID_REASON);
                 if (record && connectInvalid === null && !invalidPending) {
                     const body = { status: 'authorized' };
@@ -2193,7 +2204,8 @@ function createCore(deps) {
                         // 写入期间 logout / 新连接已接管：不删除新会话、不误报。
                         // F3 已 bump epoch，不能再用 handlerEpoch 复核。
                         const record = await readBindingRecordFor(directories);
-                        sendJson(res, 200, record
+                        const invalidNow = connectInvalidFor(root);
+                        sendJson(res, 200, record && invalidNow === null && !isLogoutInFlight(root)
                             ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
                             : { status: 'invalid' });
                         return;
@@ -2286,7 +2298,8 @@ function createCore(deps) {
                     // F3 的 epoch bump 已发生，这里不再用 handlerEpoch 复核（否则
                     // 会把已成功写入的记录误判成 invalid）。
                     const record = await readBindingRecordFor(directories);
-                    sendJson(res, 200, record
+                    const invalidNow = connectInvalidFor(root);
+                    sendJson(res, 200, record && invalidNow === null && !isLogoutInFlight(root)
                         ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
                         : { status: 'invalid' });
                     return;

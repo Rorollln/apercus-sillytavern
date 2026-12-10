@@ -2059,3 +2059,101 @@ test('status never reports authorized while a deferred 401 waits on a live sessi
     assert.equal(status.json().state, 'invalid');
     assert.equal(status.json().reason, 'login_invalid_pending');
 });
+
+// ===== logout 在飞 × 查询面 401 / 探活 / connect status =====
+// 退出登录的远端撤销要 await 网关，这段窗口里信封与代际都还没变。此前查询面
+// 401、/status 探活与 /connect/status 都可能把这条正在退出的绑定当成有效，
+// 甚至当场清一次盘，让 logout 对空信封重清、报 custom_cleared=false。
+
+function deferredGatewayLogout(gateway) {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const original = gateway.client.logout.bind(gateway.client);
+    gateway.client.logout = async (credential) => {
+        await gate;
+        return original(credential);
+    };
+    return () => release();
+}
+
+function modelsReq() {
+    return {
+        method: 'GET',
+        url: '/api/plugins/apercus-gateway/models',
+        headers: { host: 'localhost:8000' },
+        user: { directories: { root: '/u/alice' } },
+    };
+}
+
+test('a query 401 during logout in flight only defers; logout still clears once', async () => {
+    const gateway = makeGateway();
+    const release = deferredGatewayLogout(gateway);
+    gateway.client.fetchModels = async () => {
+        const error = new Error('unauthorized');
+        error.unauthorized = true;
+        throw error;
+    };
+    const h = buildCore({ gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    const logoutP = call(h.core.handlers.logout, logoutReq());
+    await flush(2);
+    const query = await call(h.core.handlers.models, modelsReq());
+    assert.equal(query.statusCode, 409);
+    assert.equal(query.json().error.code, 'binding_changed');
+    assert.equal(h.clearCalls.length, 0, '查询面 401 在 logout 在飞时不得当场清理');
+    assert.deepEqual(h.store.records.get('/u/alice'), {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    release();
+    const logout = await logoutP;
+    assert.equal(logout.statusCode, 200);
+    assert.deepEqual(logout.json(), {
+        status: 'logged_out',
+        remote_revoked: true,
+        local_cleared: true,
+        custom_cleared: true,
+    });
+    assert.equal(h.clearCalls.length, 1);
+    assert.equal(h.store.records.has('/u/alice'), false);
+});
+
+test('connect status reports invalid while logout is in flight, not authorized', async () => {
+    const gateway = makeGateway();
+    const release = deferredGatewayLogout(gateway);
+    const h = buildCore({ gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    const logoutP = call(h.core.handlers.logout, logoutReq());
+    await flush(2);
+    const status = await call(h.core.handlers.connectStatus, statusReq());
+    assert.equal(status.statusCode, 200);
+    assert.deepEqual(status.json(), { status: 'invalid' });
+
+    release();
+    await logoutP;
+});
+
+test('status does not probe the login while logout is in flight', async () => {
+    const gateway = makeGateway();
+    const release = deferredGatewayLogout(gateway);
+    const h = buildCore({ gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL, key: BINDING_KEY, username: 'alice',
+    });
+
+    const logoutP = call(h.core.handlers.logout, logoutReq());
+    await flush(2);
+    const status = await call(h.core.handlers.status, plainStatusReq());
+    await flush(4);
+    assert.equal(h.gateway.calls.meKey.length, 0, 'logout 在飞时不得探活');
+    assert.notEqual(status.json().state, 'authorized');
+
+    release();
+    await logoutP;
+});

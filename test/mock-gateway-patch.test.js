@@ -521,7 +521,23 @@ test('patch-test-instance: a fresh install into empty or absent directories stil
     }
 });
 
-test('patch-test-instance: a symlinked backup is refused instead of restoring loopback bytes', () => {
+function symlinkSupported() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-symlink-probe-'));
+    try {
+        const target = path.join(dir, 'target');
+        fs.writeFileSync(target, 'x');
+        fs.symlinkSync(target, path.join(dir, 'link'));
+        return true;
+    } catch {
+        return false;
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+const SYMLINK_SUPPORTED = symlinkSupported();
+
+test('patch-test-instance: a symlinked backup is refused instead of restoring loopback bytes', { skip: SYMLINK_SUPPORTED ? false : 'symlink creation is not permitted on this platform' }, () => {
     // 备份被换成指向另一份部署副本的链接：那份可能已被打过补丁，跟随复制
     // 会把 loopback 内容写回来还报成功。
     const install = makeInstall();
