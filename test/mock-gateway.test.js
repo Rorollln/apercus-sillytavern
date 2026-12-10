@@ -3,6 +3,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 
@@ -159,6 +160,34 @@ test('mock: logout revokes only the current credential; revoke-all revokes all',
         body: 'x'.repeat(17 * 1024),
     });
     assert.equal(oversized.status, 413);
+    // 大小写敏感：Application/JSON 不算 application/json（gin filterFlags 不小写）。
+    const upperMedia = await fetch(`${base}/api/plugin/logout`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${firstCredential}`,
+            'content-type': 'Application/JSON',
+        },
+        body: '{}',
+    });
+    assert.equal(upperMedia.status, 422);
+    // chunked（无 Content-Length）同样按实际字节数做体积闸，且先于鉴权。
+    const baseUrl = new URL(base);
+    const chunkedStatus = await new Promise((resolve, reject) => {
+        const request = http.request({
+            host: baseUrl.hostname,
+            port: baseUrl.port,
+            path: '/api/plugin/logout',
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+        }, (response) => {
+            response.resume();
+            response.on('end', () => resolve(response.statusCode));
+        });
+        request.on('error', reject);
+        for (let index = 0; index < 17; index += 1) request.write('x'.repeat(1024));
+        request.end();
+    });
+    assert.equal(chunkedStatus, 413);
     // 参数允许（gin 的 ContentType 去参数后比较）；这是正式登出，撤销凭据。
     const logout = await fetch(`${base}/api/plugin/logout`, {
         method: 'POST',

@@ -91,6 +91,29 @@ function createMockGateway(options = {}) {
             .replace(/'/g, '&#39;');
     }
 
+    // logout 专用读体：超限也不 destroy socket（先读完再回 413，否则客户端
+    // 只看到 ECONNRESET）；chunked 无 Content-Length 也按实际字节数判。
+    function readLogoutBody(req) {
+        return new Promise((resolve, reject) => {
+            let size = 0;
+            const chunks = [];
+            req.on('data', (chunk) => {
+                size += chunk.length;
+                if (size <= LOGOUT_MAX_BYTES) chunks.push(chunk);
+            });
+            req.on('end', () => {
+                if (size > LOGOUT_MAX_BYTES) return resolve({ tooLarge: true });
+                const raw = Buffer.concat(chunks).toString('utf8');
+                let json = null;
+                if (raw.length > 0) {
+                    try { json = JSON.parse(raw); } catch { json = undefined; }
+                }
+                resolve({ tooLarge: false, raw, json });
+            });
+            req.on('error', reject);
+        });
+    }
+
     function readBody(req, limit = MAX_BODY_BYTES) {
         return new Promise((resolve, reject) => {
             let size = 0;
@@ -319,10 +342,37 @@ function createMockGateway(options = {}) {
         }
 
         // ---- plugin query domain ----
-        if (req.method === 'POST' && pathName === '/api/plugin/logout'
-            && Number(req.headers['content-length'] || 0) > LOGOUT_MAX_BYTES) {
-            // 错误序：413 体积先于 401 凭据；缺 Bearer 也必须先报 413。
-            return error(res, 413, 'payload_too_large', '请求体过大');
+        // logout 的体积检查必须先于鉴权（契约错误序 413 → 401 → 422）；chunked
+        // 没有 Content-Length，只能按实际读入字节数判。
+        if (req.method === 'POST' && pathName === '/api/plugin/logout') {
+            let body;
+            try {
+                body = await readLogoutBody(req);
+            } catch {
+                return error(res, 422, 'validation_failed', '请求体读取失败');
+            }
+            if (body.tooLarge) {
+                return error(res, 413, 'payload_too_large', '请求体过大');
+            }
+            const credential = bearerCredential(req);
+            if (!credential) {
+                return error(res, 401, 'unauthorized', '插件登录凭据无效或已失效');
+            }
+            const mediaType = String(req.headers['content-type'] || '').split(';')[0].trim();
+            if (mediaType !== 'application/json') {
+                return error(res, 422, 'validation_failed', 'Content-Type 必须为 application/json');
+            }
+            const parsed = body.json;
+            const isEmptyObject = parsed !== null && typeof parsed === 'object'
+                && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
+            if (!isEmptyObject) {
+                return error(res, 422, 'validation_failed', '请求体必须为空 JSON 对象');
+            }
+            credential.revoked = true;
+            if (state.activeCredentialByUser.get(credential.username) === credential.value) {
+                state.activeCredentialByUser.delete(credential.username);
+            }
+            return sendEmpty(res, 204);
         }
         if (pathName.startsWith('/api/plugin/')) {
             const credential = bearerCredential(req);
@@ -394,34 +444,6 @@ function createMockGateway(options = {}) {
             }
             if (req.method === 'GET' && pathName === '/api/plugin/me/usage') {
                 return sendJson(res, 200, { usage: [] });
-            }
-            if (req.method === 'POST' && pathName === '/api/plugin/logout') {
-                // 契约 connect §0.5：Content-Type application/json（大小写敏感，允许
-                // 参数如 charset），请求体空对象 {}；未知字段/非空体/缺头一律 422。
-                const mediaType = String(req.headers['content-type'] || '').split(';')[0].trim();
-                if (mediaType !== 'application/json') {
-                    return error(res, 422, 'validation_failed', 'Content-Type 必须为 application/json');
-                }
-                let body = null;
-                try {
-                    body = await readBody(req, LOGOUT_MAX_BYTES);
-                } catch (readError) {
-                    if (readError && readError.message === 'body_too_large') {
-                        return error(res, 413, 'payload_too_large', '请求体过大');
-                    }
-                    return error(res, 422, 'validation_failed', '请求体 JSON 非法');
-                }
-                const parsed = body ? body.json : null;
-                const isEmptyObject = parsed !== null && typeof parsed === 'object'
-                    && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
-                if (!isEmptyObject) {
-                    return error(res, 422, 'validation_failed', '请求体必须为空 JSON 对象');
-                }
-                credential.revoked = true;
-                if (state.activeCredentialByUser.get(credential.username) === credential.value) {
-                    state.activeCredentialByUser.delete(credential.username);
-                }
-                return sendEmpty(res, 204);
             }
             return error(res, 404, 'not_found', '未知端点');
         }
