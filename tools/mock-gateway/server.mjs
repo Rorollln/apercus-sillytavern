@@ -389,6 +389,17 @@ function createMockGateway(options = {}) {
                 return sendJson(res, 200, { usage: [] });
             }
             if (req.method === 'POST' && pathName === '/api/plugin/logout') {
+                // 契约 connect §0.5：Content-Type application/json，请求体空对象 {}；
+                // 未知字段/非空体/缺头一律 422（与真实 bindStrictJSON 同口径）。
+                const isJsonType = String(req.headers['content-type'] || '').split(';')[0]
+                    .trim().toLowerCase() === 'application/json';
+                const body = isJsonType ? await readBody(req).catch(() => null) : null;
+                const parsed = body ? body.json : null;
+                const isEmptyObject = parsed !== null && typeof parsed === 'object'
+                    && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
+                if (!isEmptyObject) {
+                    return error(res, 422, 'validation_failed', '请求体必须为空 JSON 对象');
+                }
                 credential.revoked = true;
                 if (state.activeCredentialByUser.get(credential.username) === credential.value) {
                     state.activeCredentialByUser.delete(credential.username);

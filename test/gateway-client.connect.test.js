@@ -192,7 +192,6 @@ test('pollConnect posts the polling secret and parses pending/approved strictly'
 test('pollConnect maps 404 to invalid and every other failure to the fixed error', async () => {
     const notFound = makeClient(makeFetch({ status: 404, body: streamOf('{"error":"nope"}') }));
     assert.deepEqual(await notFound.pollConnect('secret_abc'), { status: 'invalid' });
-    assert.equal(notFound.url, undefined);
 
     const badPayloads = [
         {},
@@ -244,31 +243,37 @@ test('pollConnect never retries (polling itself is the retry mechanism)', async 
     assert.equal(fetchImpl.calls.length, 1);
 });
 
-test('logout sends no body/content-type; 204 succeeds and 401 counts as already revoked (H12)', async () => {
+test('logout sends {} with JSON content-type; 204 succeeds and 401 counts as already revoked (H12)', async () => {
     const fetchImpl = makeFetch({ status: 204 });
     const client = makeClient(fetchImpl);
     assert.deepEqual(await client.logout('cred_abc'), { status: 'logged_out' });
     assert.equal(fetchImpl.calls[0].url, LOGOUT_URL);
     assert.equal(fetchImpl.calls[0].options.method, 'POST');
     assert.equal(fetchImpl.calls[0].options.redirect, 'error');
-    // v1.35 connect-0.5：204 无 body；非空体/未知字段 → 422。故只带 accept 与
-    // authorization，不发送 body、不发送 content-type。
+    // 契约 connect §0.5：requestBody 必填、Content-Type application/json、
+    // 请求体空对象 {}；204 响应无 body。
     assert.deepEqual(fetchImpl.calls[0].options.headers, {
         accept: 'application/json',
+        'content-type': 'application/json',
         authorization: 'Bearer cred_abc',
     });
-    assert.equal(Object.hasOwn(fetchImpl.calls[0].options, 'body'), false);
+    assert.equal(fetchImpl.calls[0].options.body, '{}');
     assert.ok(fetchImpl.calls[0].options.signal);
 
-    // 严格网关：非空体或 content-type 一律 422；本请求必须通过并拿到 204。
+    // 真实网关（bindStrictJSON）：Content-Type 非 application/json 或请求体不是
+    // 空对象一律 422；本请求必须通过并拿到 204。
     const strictFetch = makeFetch((url, options) => {
-        const hasBody = Object.hasOwn(options, 'body') && options.body !== undefined;
-        const hasContentType = Object.hasOwn(options.headers || {}, 'content-type');
-        return hasBody || hasContentType ? { status: 422 } : { status: 204 };
+        const isJsonType = String(options.headers?.['content-type'] || '').toLowerCase()
+            === 'application/json';
+        let parsed = null;
+        try { parsed = JSON.parse(options.body); } catch { parsed = null; }
+        const isEmptyObject = parsed !== null && typeof parsed === 'object'
+            && !Array.isArray(parsed) && Object.keys(parsed).length === 0;
+        return isJsonType && isEmptyObject ? { status: 204 } : { status: 422 };
     });
     assert.deepEqual(await makeClient(strictFetch).logout('cred_abc'), { status: 'logged_out' });
-    assert.equal(Object.hasOwn(strictFetch.calls[0].options, 'body'), false);
-    assert.equal(strictFetch.calls[0].options.headers['content-type'], undefined);
+    assert.equal(strictFetch.calls[0].options.headers['content-type'], 'application/json');
+    assert.equal(strictFetch.calls[0].options.body, '{}');
 
     // H12：网关 401 = 该登录凭据已失效/已撤销，等价于远端撤销成功。
     const revoked = makeClient(makeFetch({ status: 401 }));

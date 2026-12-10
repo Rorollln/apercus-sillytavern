@@ -127,9 +127,19 @@ test('mock: logout revokes only the current credential; revoke-all revokes all',
     const connect = await startAndApprove(base);
     const firstCredential = Array.from(gateway.state.credentials.values())[0].value;
 
-    const logout = await fetch(`${base}/api/plugin/logout`, {
+    // 契约 connect §0.5：缺 Content-Type/缺 {} 体 → 422；插件实际请求形状必须 204。
+    const missingBody = await fetch(`${base}/api/plugin/logout`, {
         method: 'POST',
         headers: { authorization: `Bearer ${firstCredential}` },
+    });
+    assert.equal(missingBody.status, 422);
+    const logout = await fetch(`${base}/api/plugin/logout`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${firstCredential}`,
+            'content-type': 'application/json',
+        },
+        body: '{}',
     });
     assert.equal(logout.status, 204);
     const afterLogout = await jsonCall(base, '/api/plugin/me', {

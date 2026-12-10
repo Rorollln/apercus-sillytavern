@@ -468,9 +468,8 @@ function createGatewayClient(deps) {
 
     // POST /api/plugin/logout，Bearer 登录凭据；204 视为成功；401 表示该凭据
     // 已失效/已撤销（H12：等价于远端已撤销，成功返回，不当作失败）；其他状态
-    // → 固定错误。v1.35 connect-0.5：204 响应无 body；网关对非空请求体/未知
-    // 字段回 422，因此本请求不发送 body、不发送 content-type（只带 accept 与
-    // authorization）。本地清理由调用方无条件执行，不依赖本函数结果。
+    // → 固定错误。契约 connect §0.5 / openapi：requestBody 必填，Content-Type
+    // application/json，请求体为空对象 {}（未知字段 422）；204 响应无 body。
     async function logout(loginCredential) {
         const makeError = () => new GatewayClientError(LOGOUT_CODE, MESSAGE_LOGOUT_FAILED);
         if (!isValidLoginCredential(loginCredential)) {
@@ -482,8 +481,10 @@ function createGatewayClient(deps) {
                 method: 'POST',
                 headers: {
                     accept: 'application/json',
+                    'content-type': 'application/json',
                     authorization: `Bearer ${loginCredential}`,
                 },
+                body: '{}',
             },
             makeError,
         );

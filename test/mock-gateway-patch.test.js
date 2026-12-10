@@ -59,6 +59,11 @@ test('patch-test-instance: localhost is canonicalized and restore returns real h
         assert.match(gatewayClient, /const GATEWAY_HOST = '127\.0\.0\.1';/);
         const uiLogic = fs.readFileSync(path.join(install.uiDir, 'logic.mjs'), 'utf8');
         assert.match(uiLogic, /export const GATEWAY_HOST = '127\.0\.0\.1';/);
+        // B3 模型接入：UI 写 Custom URL 与服务端来源闸都必须跟随 mock 基址。
+        assert.match(uiLogic, /export const GATEWAY_CUSTOM_BASE_URL = 'http:\/\/127\.0\.0\.1:9100\/v1';/);
+        assert.match(uiLogic, /export const GATEWAY_DATA_HOST = '127\.0\.0\.1';/);
+        const secretsBinding = fs.readFileSync(path.join(install.serverDir, 'secrets-binding.js'), 'utf8');
+        assert.match(secretsBinding, /const GATEWAY_CUSTOM_URL = 'http:\/\/127\.0\.0\.1:9100\/v1';/);
 
         const restored = run(['--restore', ...argsFor(install)]);
         assert.equal(restored.status, 0, restored.stderr);
@@ -67,6 +72,10 @@ test('patch-test-instance: localhost is canonicalized and restore returns real h
         assert.match(restoredClient, /const GATEWAY_HOST = 'gateway\.apercus\.ai';/);
         const restoredCore = fs.readFileSync(path.join(install.serverDir, 'core.js'), 'utf8');
         assert.match(restoredCore, /const DATA_ORIGIN = 'https:\/\/api\.apercus\.ai';/);
+        const restoredUiLogic = fs.readFileSync(path.join(install.uiDir, 'logic.mjs'), 'utf8');
+        assert.match(restoredUiLogic, /export const GATEWAY_CUSTOM_BASE_URL = 'https:\/\/api\.apercus\.ai\/v1';/);
+        const restoredSecrets = fs.readFileSync(path.join(install.serverDir, 'secrets-binding.js'), 'utf8');
+        assert.match(restoredSecrets, /const GATEWAY_CUSTOM_URL = 'https:\/\/api\.apercus\.ai\/v1';/);
         // 清单与备份都清干净，第二次 --restore 不会去猜原始文件。
         assert.equal(fs.existsSync(path.join(install.serverDir, '.mock-patch-manifest.json')), false);
         assert.equal(fs.existsSync(path.join(install.uiDir, '.mock-patch-manifest.json')), false);

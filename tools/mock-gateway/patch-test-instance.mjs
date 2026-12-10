@@ -882,6 +882,15 @@ function patchServer(sourceDir, targetDir, baseInfo) {
                 'core DATA_ORIGIN',
             );
         }
+        if (name === 'secrets-binding.js') {
+            // B3 的 Custom 来源闸按这个常量判定；不改会让 mock 基址写回被闸拒绝。
+            content = replaceOnce(
+                content,
+                "const GATEWAY_CUSTOM_URL = 'https://api.apercus.ai/v1';",
+                `const GATEWAY_CUSTOM_URL = '${baseInfo.base}/v1';`,
+                'secrets-binding GATEWAY_CUSTOM_URL',
+            );
+        }
         fs.writeFileSync(path.join(targetDir, name), content, 'utf8');
     }
 }
@@ -896,6 +905,20 @@ function patchUi(sourceDir, targetDir, baseInfo) {
                 "export const GATEWAY_HOST = 'gateway.apercus.ai';",
                 `export const GATEWAY_HOST = '${baseInfo.host}';`,
                 'ui GATEWAY_HOST',
+            );
+            // 模型接入路径用这两个常量写/判定 Custom URL；不 patch 的话 mock
+            // 实例里 UI 会写生产基址、服务端按 mock 基址拒绝（apply-model 422）。
+            content = replaceOnce(
+                content,
+                "export const GATEWAY_CUSTOM_BASE_URL = 'https://api.apercus.ai/v1';",
+                `export const GATEWAY_CUSTOM_BASE_URL = '${baseInfo.base}/v1';`,
+                'ui GATEWAY_CUSTOM_BASE_URL',
+            );
+            content = replaceOnce(
+                content,
+                "export const GATEWAY_DATA_HOST = 'api.apercus.ai';",
+                `export const GATEWAY_DATA_HOST = '${baseInfo.host}';`,
+                'ui GATEWAY_DATA_HOST',
             );
             content = replaceOnce(
                 content,
