@@ -1243,7 +1243,7 @@ function noteAuthorizedIdentity(value) {
     return false;
 }
 
-async function refreshStatus() {
+async function refreshStatus(connectSeqGuard) {
     if (!els) return;
     try {
         els.statusLine.textContent = '正在读取插件状态…';
@@ -1255,7 +1255,7 @@ async function refreshStatus() {
     // 一处处理异常。渲染阶段抛错若原样传出，会变成无人等待的未处理拒绝。
     // 这里用两条独立链条：statusInflight 供焦点回调等待（必须永不拒绝），
     // 刷新本身仍在这里把异常收住。
-    const run = refreshStatusInner(seq);
+    const run = refreshStatusInner(seq, connectSeqGuard);
     statusInflight = run.then(() => undefined, () => undefined);
     try {
         await run;
@@ -1264,7 +1264,7 @@ async function refreshStatus() {
     }
 }
 
-async function refreshStatusInner(seq) {
+async function refreshStatusInner(seq, connectSeqGuard) {
     // 绑定冲突只能由「冲突之后发起」的状态请求解除；请求在途中新发生的
     // 冲突（序号变了）说明这次响应早于冲突，不能拿来解除。
     const conflictSeq = state.quotaConflictSeq;
@@ -1272,6 +1272,13 @@ async function refreshStatusInner(seq) {
     const seenErrorSeq = state.connectErrorSeq;
     const result = await request('/status');
     if (seq !== statusRequestSeq) return;
+    // 调用方属于某个连接会话时，会话已切换说明这次响应描述的是旧会话。
+    // 不应用它（否则旧 authorized 会把新会话的等待授权提示和按钮状态改回去），
+    // 只按现有状态重画，冲掉入口的「正在读取…」。
+    if (connectSeqGuard !== undefined && connectSeqGuard !== state.connectPollSeq) {
+        renderStatus();
+        return;
+    }
     if (!result.ok) {
         state.status = null;
         state.statusError = describeError(result, '插件状态不可用');
@@ -1799,6 +1806,9 @@ async function pollConnectOnceInner(seq) {
     state.connectStatus = parsed.value;
     if (parsed.value.status === 'authorized') {
         stopConnectPolling();
+        // stopConnectPolling 已把自己这一轮的序号作废；记下当前序号，refreshStatus
+        // 期间若又有新的连接/退出会话，旧结果不得覆盖新会话的提示与按钮。
+        const settledSeq = state.connectPollSeq;
         hideConnectLink();
         state.connectFallback = false;
         state.connectPending = false;
@@ -1808,7 +1818,8 @@ async function pollConnectOnceInner(seq) {
         setConnectNote(parsed.value.username
             ? `已授权：${parsed.value.username}。已授权不等于已连接，模型连接状态以酒馆为准。`
             : '已授权。已授权不等于已连接，模型连接状态以酒馆为准。');
-        await refreshStatus();
+        await refreshStatus(settledSeq);
+        if (state.connectPollSeq !== settledSeq) return;
         if (els) els.logoutButton.hidden = false;
         setConnectNote(parsed.value.username
             ? `已授权：${parsed.value.username}。已授权不等于已连接，模型连接状态以酒馆为准。`

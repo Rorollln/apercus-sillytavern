@@ -2369,6 +2369,39 @@ test('a stale connect poll response cannot terminate a newer polling session', a
     await settle();
 });
 
+test('a stale authorized poll cannot overwrite a newer session after its status refresh', async () => {
+    resetAll();
+    // 基线：面板此刻正在等待网页授权。
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    // pending 渲染会自动恢复轮询，先停掉，建立干净基线。
+    mod.stopConnectPolling();
+    // 旧会话拿到 authorized，随后的 /status 被挂起；新会话在这期间开始。
+    const statusGate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.state.connectPolling, false, 'authorized 已停止旧轮询');
+
+    mod.startConnectPolling();
+    await settle();
+    assert.ok(mod.els.loginNote.textContent.includes('等待网页授权'));
+
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false,
+        '旧会话不得把新会话提示改回已授权');
+    assert.equal(mod.els.logoutButton.hidden, true, '旧会话不得提前露出退出按钮');
+
+    mod.stopConnectPolling();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
 test('G1: custom_source_write_partial keeps the gateway URL and marks the key state unknown', async () => {
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
