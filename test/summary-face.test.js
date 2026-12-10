@@ -392,6 +392,7 @@ test('a legacy binding is backfilled once even under concurrent first requests',
         await new Promise((resolve) => setImmediate(resolve));
     }
     releaseFetch();
+    assert.equal(fetchEntered, 2, '两个请求必须都到达取数点');
     for (let index = 0; index < 20 && active === 0; index += 1) {
         await new Promise((resolve) => setImmediate(resolve));
     }
