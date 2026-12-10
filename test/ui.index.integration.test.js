@@ -290,6 +290,10 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/connect/status`) {
         connectStatusCalls += 1;
         fetchEvents.push('/connect/status');
+        if (queryFixtures.connectStatusMaxCalls
+            && connectStatusCalls > queryFixtures.connectStatusMaxCalls) {
+            throw new Error('connect_status_runaway');
+        }
         if (queryFixtures.connectStatusDeferred) {
             const deferred = queryFixtures.connectStatusDeferred.shift();
             if (deferred) {
@@ -2412,6 +2416,7 @@ test('a contract-invalid connect status stops polling without a hot restart loop
     mod.stopConnectPolling();
     // 服务端返回契约外状态：停止轮询、显示持久错误，不得被缓存 pending 自动重启。
     queryFixtures.connectStatusValue = { status: 'contract_drift' };
+    queryFixtures.connectStatusMaxCalls = connectStatusCalls + 1;
     mod.startConnectPolling();
     await settle();
     assert.equal(mod.state.connectPolling, false);
@@ -2442,13 +2447,39 @@ test('an authorized connect status does not overrule a failed /status refresh', 
     // 或退出按钮，以 /status 的失败结论为准。
     queryFixtures.statusFail = 502;
     connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    const statusCallsBefore = statusCalls;
     mod.startConnectPolling();
     await settle();
+    assert.equal(mod.state.connectStatus.status, 'authorized',
+        '授权轮询必须真的执行过');
+    assert.ok(statusCalls > statusCallsBefore, '必须复核 /status');
     assert.equal(mod.els.logoutButton.hidden, true);
     assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false);
 
     mod.stopConnectPolling();
     queryFixtures.statusFail = 0;
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
+test('an authorized poll does not overwrite the /status identity with a stale username', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    mod.stopConnectPolling();
+    // /status 已确认 bob，/connect/status 的旧会话仍说 alice：提示以 /status 为准。
+    queryFixtures.status = { ...statusPayload(), username: 'bob' };
+    connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false,
+        '不得写出 poll 响应里的旧身份');
+    assert.ok(mod.els.loginNote.textContent.includes('已授权：bob'));
+
+    mod.stopConnectPolling();
     queryFixtures.status = statusPayload();
     await mod.refreshStatus();
     await settle();

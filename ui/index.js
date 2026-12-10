@@ -1111,9 +1111,11 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
     if (switchSource === true) switchToCustomSource(settings);
     syncNativeCustomModelSelect(name);
     await reassertCustomModel(name);
-    // 复核期间有更新确认（B）接手：A 不再写提示/关弹窗/同步展示，交给 B。
-    if (applySeq !== modelRequestSeq) return;
+    // 原生展示必须先于序号判断同步：取消/关闭弹窗也会让序号变，但没有新确认
+    // 接手；此时 A 的 key/URL 已落库，原生框若停在旧第三方地址，用户提交会把
+    // 网关 key 配到第三方端点。提示与关弹窗仍交给最新确认。
     syncNativeCustomDisplay(name);
+    if (applySeq !== modelRequestSeq) return;
     agToast('success', switchSource
         ? `已接入模型：${name}（对话补全源已切换为 Custom）。`
         : `已接入模型：${name}。`);
@@ -1818,6 +1820,9 @@ async function pollConnectOnceInner(seq) {
         // 形成以网络往返为周期的紧循环，且错误提示同帧被“等待网页授权”覆盖。
         stopConnectPolling();
         state.connectContractFailed = true;
+        // 与其他终态一致：回退链接属于已停止的授权流程，不能继续可点。
+        hideConnectLink();
+        state.connectFallback = false;
         const message = `连接状态响应不符合契约（${parsed.reason}）。`;
         setConnectError(message, 'connect');
         setConnectNote(message);
@@ -1844,9 +1849,12 @@ async function pollConnectOnceInner(seq) {
         // /status 失败或给出非授权状态时，以 renderStatus 的结论为准：不能凭
         // /connect/status 的 approved 结论把“已授权”和退出按钮写回去。
         if (state.statusError || !state.status || !L.isAuthorized(state.status)) return;
+        // 身份以 /status 的结论为准：/connect/status 与 /status 可能描述不同账号
+        // （跨标签换绑），提示不能写出 poll 响应里的旧身份。
+        const confirmedUsername = state.status.value.username;
         if (els) els.logoutButton.hidden = false;
-        setConnectNote(parsed.value.username
-            ? `已授权：${parsed.value.username}。已授权不等于已连接，模型连接状态以酒馆为准。`
+        setConnectNote(confirmedUsername
+            ? `已授权：${confirmedUsername}。已授权不等于已连接，模型连接状态以酒馆为准。`
             : '已授权。已授权不等于已连接，模型连接状态以酒馆为准。');
         return;
     }
