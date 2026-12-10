@@ -2590,6 +2590,53 @@ test('a /status started before a contract violation cannot clear it when it land
     }
 });
 
+test('logout resets the contract-failure latch so a later legal status can resume polling', async () => {
+    resetAll();
+    const originalOpen = globalThis.window.open;
+    globalThis.window.open = () => null;
+    try {
+        await mod.doConnect();
+        await settle();
+        assert.equal(mod.els.connectLink.hidden, false);
+        mod.stopConnectPolling();
+
+        queryFixtures.connectStatusValue = { status: 'contract_drift' };
+        queryFixtures.connectStatusMaxCalls = connectStatusCalls + 1;
+        mod.startConnectPolling();
+        await settle();
+        assert.equal(mod.state.connectContractFailed, true);
+        assert.ok(mod.els.loginNote.textContent.includes('不符合契约'));
+
+        queryFixtures.logout = { status: 'logged_out', remote_revoked: true, local_cleared: true };
+        queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
+        delete queryFixtures.status.username;
+        await mod.doLogout();
+        await settle();
+        // clearConnectError 会把序号清零；闩锁必须一起复位，否则之后任何合法
+        // /status 都因 seenErrorSeq=0 永远解不开，轮询与死链一起卡住。
+        assert.equal(mod.state.connectContractFailed, false);
+        assert.equal(mod.state.connectError, null);
+
+        // 退出后另一标签/服务端重新发起连接：合法 pending 必须恢复轮询。
+        queryFixtures.status = { ...statusPayload(), state: 'pending', connect_pending: true };
+        delete queryFixtures.status.username;
+        queryFixtures.connectStatusValue = { status: 'pending' };
+        delete queryFixtures.connectStatusMaxCalls;
+        await mod.refreshStatus();
+        await settle();
+        assert.equal(mod.state.connectContractFailed, false);
+        assert.equal(mod.state.connectPolling, true, '合法 pending 必须恢复轮询');
+    } finally {
+        mod.stopConnectPolling();
+        globalThis.window.open = originalOpen;
+        queryFixtures.status = statusPayload();
+        delete queryFixtures.connectStatusMaxCalls;
+        queryFixtures.connectStatusValue = undefined;
+        await mod.refreshStatus();
+        await settle();
+    }
+});
+
 test('a contract violation followed by a dead session retires the fallback link', async () => {
     resetAll();
     const originalOpen = globalThis.window.open;

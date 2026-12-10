@@ -1892,6 +1892,10 @@ async function doLogout() {
     state.connectPending = true;
     state.logoutPending = true;
     clearConnectError();
+    // clearConnectError 会把序号清零；契约失败的解除判据依赖序号，若不在这里
+    // 复位闩锁，之后任何 /status 的 seenErrorSeq 都是 0，闩锁永远解不开，
+    // 轮询不再恢复、死链接也收不走。退出后会话已由服务端清理，复位是对称的。
+    state.connectContractFailed = false;
     renderStatus();
     const result = await request('/logout', { method: 'POST', body: '{}' });
     state.connectPending = false;

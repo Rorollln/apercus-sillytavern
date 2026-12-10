@@ -2128,7 +2128,9 @@ test('session TTL expiry during a failed approved write revokes the pending cred
     assert.equal(polled.statusCode, 200);
     assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
         '过期后才失败的 approved 凭据必须撤销');
-    assert.equal(h.store.records.has('/u/alice'), false);
+    // 过期会话必须在落定时清掉：留着会让重试分支对一个已撤销的凭据答
+    // pending/write_retry，而不是如实报 invalid。
+    assert.equal(polled.json().status, 'invalid');
 });
 
 test('a concurrent connect status during an approved write retry answers pending without polling', async () => {

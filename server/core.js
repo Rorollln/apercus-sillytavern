@@ -2395,7 +2395,16 @@ function createCore(deps) {
                 sendJson(res, 200, { status: 'invalid' });
             } else {
                 // 双写失败：保留取件态，后续 status 重试写入（不重新 poll）；
-                // 附重试态供 UI/诊断（≤3 次仍 pending）。
+                // 附重试态供 UI/诊断。若会话已被过期清理/登出/新连接摘除，
+                // 这条取件不会再重试（可能已被撤销）：不能答 pending 让 UI
+                // 再等一个周期，按当前存储态如实回答。
+                if (connectSessions.get(root) !== session) {
+                    const record = await readBindingRecordFor(directories);
+                    sendJson(res, 200, record && connectInvalidFor(root) === null
+                        ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
+                        : { status: 'invalid' });
+                    return;
+                }
                 sendJson(res, 200, {
                     status: 'pending',
                     write_retry: { attempt: session.writeFailures, max: APPROVED_WRITE_MAX_ATTEMPTS },
