@@ -2548,6 +2548,48 @@ test('a contract violation followed by a pending status clears the error and kee
     }
 });
 
+test('a /status started before a contract violation cannot clear it when it lands late', async () => {
+    resetAll();
+    const originalOpen = globalThis.window.open;
+    globalThis.window.open = () => null;
+    try {
+        await mod.doConnect();
+        await settle();
+        assert.equal(mod.els.connectLink.hidden, false);
+        mod.stopConnectPolling();
+
+        // 契约失败之前发起、之后才返回的 /status：内容是失败前的 authorized，
+        // 它晚到一步不代表连接会话已经消失。
+        const late = makeDeferred();
+        queryFixtures.statusDeferred = [{ promise: late.promise, value: statusPayload() }];
+        const staleStatus = mod.refreshStatus();
+        await settle();
+
+        queryFixtures.connectStatusValue = { status: 'contract_drift' };
+        queryFixtures.connectStatusMaxCalls = connectStatusCalls + 1;
+        mod.startConnectPolling();
+        await settle();
+        assert.equal(mod.state.connectContractFailed, true);
+        assert.ok(mod.els.loginNote.textContent.includes('不符合契约'));
+
+        late.resolve();
+        await staleStatus;
+        await settle();
+        // 旧响应不得解除契约失败：服务端会话可能仍在，错误文案与回退链接都得留着。
+        assert.equal(mod.state.connectContractFailed, true);
+        assert.ok(mod.els.loginNote.textContent.includes('不符合契约'));
+        assert.equal(mod.els.connectLink.hidden, false);
+        assert.equal(mod.state.connectFallback, true);
+        assert.equal(mod.state.connectPolling, false);
+    } finally {
+        mod.stopConnectPolling();
+        globalThis.window.open = originalOpen;
+        queryFixtures.status = statusPayload();
+        await mod.refreshStatus();
+        await settle();
+    }
+});
+
 test('a contract violation followed by a dead session retires the fallback link', async () => {
     resetAll();
     const originalOpen = globalThis.window.open;

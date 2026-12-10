@@ -1317,7 +1317,12 @@ async function refreshStatusInner(seq, connectSeqGuard) {
     // 服务端已给出合法状态：契约外响应造成的停轮询解除，下次 pending 可自动
     // 恢复。同时清掉那次契约错误，并在没有存活连接会话时收回回退链接——
     // 否则会长期显示致命错误文案或留下一条指向已失效请求的链接。
-    if (state.connectContractFailed) {
+    // 只有「契约失败之后发起」的 /status 才有资格解除：失败前就在途的旧响应
+    // 描述的是失败前的服务端状态，晚到一步会把仍存活的连接会话从 UI 抹掉
+    //（清错误、收链接、不重启轮询）。判据与下面的连接错误清除同源。
+    if (state.connectContractFailed
+        && seenErrorSeq !== 0
+        && seenErrorSeq === state.connectErrorSeq) {
         state.connectContractFailed = false;
         if (state.connectErrorKind === 'connect') clearConnectError();
         if (parsed.value.state !== 'pending' && parsed.value.connect_pending !== true) {
