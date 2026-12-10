@@ -1158,3 +1158,39 @@ test('retryCustomSync does not write the key back while Custom URL points elsewh
         await fs.rm(root, { recursive: true, force: true });
     }
 });
+
+test('refreshKey does not write the rotated key into a Custom source pointed elsewhere', async () => {
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const nodePath = require('node:path');
+    const store = {
+        apercus_gateway: envelope('old-key', 'alice', 'cred_keep', ['old-key']),
+        api_key_custom: customList({ id: 1, value: 'old-key', active: true }),
+    };
+    const { Manager, events } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-refresh-sync-'));
+    try {
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://third-party.example/v1' }), 'utf8');
+        const refreshed = await adapter.refreshKey({ root }, 'new-key', 'alice', {
+            expectedLoginCredential: 'cred_keep',
+        });
+        assert.equal(refreshed.envelope, true, '信封必须照常刷新');
+        assert.equal(refreshed.custom, false, 'URL 非网关时不得写 Custom');
+        // 信封已是新 key，Custom 仍是旧 key（没有把新 key 送出去）。
+        assert.equal(
+            JSON.parse(store.apercus_gateway).key,
+            'new-key',
+        );
+        assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'old-key');
+        assert.equal(events.writes.filter((item) => item.name === 'api_key_custom').length, 0);
+
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+        assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: false, synced: true });
+        assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});

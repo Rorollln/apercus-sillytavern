@@ -587,22 +587,31 @@ function createSecretBindingAdapter(options) {
                 && (current.customKeys.includes(active) || active === current.key);
             if (customOwned) {
                 if (active !== key) {
-                    try {
-                        const id = await manager.writeSecret(
-                            CUSTOM_SOURCE_NAMESPACE, key, CUSTOM_SOURCE_LABEL,
-                        );
-                        if (id !== undefined && id !== null) {
-                            customSourceWriteIds.set(directories.root, id);
-                        } else {
-                            customSourceWriteIds.delete(directories.root);
-                        }
-                        // H3：同步成功，待修复标记清除。
-                        customSyncPending.delete(directories.root);
-                    } catch {
+                    // 安全前置（与 /apply-model、retryCustomSync 同口径）：key 轮换
+                    // 同样不能把新 key 写进已指向第三方的 Custom 源。信封照常刷新，
+                    // 保留待同步标记，URL 指回网关后由 retryCustomSync 补写。
+                    const customTarget = await readCustomUrl(directories);
+                    if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_URL) {
                         custom = false;
-                        // H3：信封已刷新但 Custom 仍是旧插件值；记录待修复，
-                        // 后续 /status 探活重试（不因此推翻信封刷新）。
                         customSyncPending.set(directories.root, true);
+                    } else {
+                        try {
+                            const id = await manager.writeSecret(
+                                CUSTOM_SOURCE_NAMESPACE, key, CUSTOM_SOURCE_LABEL,
+                            );
+                            if (id !== undefined && id !== null) {
+                                customSourceWriteIds.set(directories.root, id);
+                            } else {
+                                customSourceWriteIds.delete(directories.root);
+                            }
+                            // H3：同步成功，待修复标记清除。
+                            customSyncPending.delete(directories.root);
+                        } catch {
+                            custom = false;
+                            // H3：信封已刷新但 Custom 仍是旧插件值；记录待修复，
+                            // 后续 /status 探活重试（不因此推翻信封刷新）。
+                            customSyncPending.set(directories.root, true);
+                        }
                     }
                 } else {
                     // 活动值已是新 key：无需同步。
