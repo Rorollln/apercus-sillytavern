@@ -556,6 +556,7 @@ function resetAll() {
     mod.state.connectPending = false;
     mod.state.connectError = null;
     mod.state.connectStatus = null;
+    mod.state.connectContractFailed = false;
     // 递增而非归零：让上一测试遗留的在途请求成为旧世代。
     mod.state.authGeneration += 1;
     mod.state.wasAuthorized = false;
@@ -2402,6 +2403,57 @@ test('a stale authorized poll cannot overwrite a newer session after its status 
     await settle();
 });
 
+test('a contract-invalid connect status stops polling without a hot restart loop', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    mod.stopConnectPolling();
+    // 服务端返回契约外状态：停止轮询、显示持久错误，不得被缓存 pending 自动重启。
+    queryFixtures.connectStatusValue = { status: 'contract_drift' };
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.state.connectPolling, false);
+    const callsAfterFailure = connectStatusCalls;
+    assert.ok(mod.els.loginNote.textContent.includes('不符合契约'));
+
+    mod.renderStatus();
+    await settle();
+    assert.equal(mod.state.connectPolling, false, '错误未解除前不得自动重启轮询');
+    assert.equal(connectStatusCalls, callsAfterFailure, '不得形成无间隔的紧循环');
+
+    // 用户重新点“连接”或 /status 给出合法状态后解除。
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.state.connectContractFailed, false);
+    assert.equal(mod.state.connectPolling, false);
+});
+
+test('an authorized connect status does not overrule a failed /status refresh', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    mod.stopConnectPolling();
+    // /connect/status 返回 authorized，随后的 /status 失败：不得显示“已授权”
+    // 或退出按钮，以 /status 的失败结论为准。
+    queryFixtures.statusFail = 502;
+    connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.els.logoutButton.hidden, true);
+    assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false);
+
+    mod.stopConnectPolling();
+    queryFixtures.statusFail = 0;
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
 test('G1: custom_source_write_partial keeps the gateway URL and marks the key state unknown', async () => {
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
@@ -2818,6 +2870,10 @@ test('W10c: a login-invalid apply response refreshes status and clears the gatew
     assert.equal(mod.state.status.value.state, 'invalid');
     assert.equal(ctx.chatCompletionSettings.custom_url, '');
     assert.equal(ctx.chatCompletionSettings.custom_model, '');
+    const errorToast = lastToast('error');
+    assert.ok(errorToast.message.includes('登录已失效'), '登录失效必须如实提示');
+    assert.equal(errorToast.message.includes('设置已变更'), false,
+        '不得把登录失效说成用户改了设置');
 });
 
 test('W5: successful apply syncs the native Custom URL and model display fields', async () => {

@@ -82,6 +82,10 @@ const state = {
     statusRefreshMs: 0,
     // G11：自动开窗被浏览器拦截 → true；轮询期间保留回退提示不被覆盖。
     connectFallback: false,
+    // /connect/status 返回契约外形状：停止轮询并抑制 renderStatus 的自动恢复，
+    // 否则缓存 pending 会立即重启轮询、形成无 5 秒间隔的紧循环。合法的 /status
+    // 或用户重新点「连接」后解除。
+    connectContractFailed: false,
     // G2：保存路径降级（无 script.js saveSettings / 无法确认 SETTINGS_UPDATED）。
     settingsSaveUncertain: false,
     // H4：最近一次 authorized 观察到的账号标识（服务端 /status 的 username；
@@ -1041,6 +1045,10 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
             } else {
                 agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（期间预设已变更，请检查当前 Custom 设置）`);
             }
+        } else if (loginInvalid) {
+            // 登录失效不是“等待期间设置已变更”：URL 已被清空，提示要说清原因
+            // 与下一步（重新连接），不能把用户没做过的设置变更归因给用户。
+            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（登录已失效，已清空网关 Custom URL，请重新连接）`);
         } else if (rollback) {
             // W4：等待期间用户取消/切换预设，旧快照会覆盖新配置；保留当前值。
             agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（等待期间设置已变更，未回滚当前设置）`);
@@ -1087,7 +1095,9 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
                 ? '接入已取消：等待期间设置已变更，已清理本次写入的 Custom key，未切换对话补全源。'
                 : '接入已取消：等待期间设置已变更，凭据可能残留，请重试清理或退出登录。');
         }
-        if (stillCurrent && modelDialog && modelDialog.open) modelDialog.close();
+        // await cleanup 期间可能有新的确认（B）开始：用最新序号判断，别把
+        // B 的弹窗当成 A 的关掉。
+        if (applySeq === modelRequestSeq && modelDialog && modelDialog.open) modelDialog.close();
         renderModels();
         renderAntitrunc();
         return;
@@ -1101,6 +1111,8 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
     if (switchSource === true) switchToCustomSource(settings);
     syncNativeCustomModelSelect(name);
     await reassertCustomModel(name);
+    // 复核期间有更新确认（B）接手：A 不再写提示/关弹窗/同步展示，交给 B。
+    if (applySeq !== modelRequestSeq) return;
     syncNativeCustomDisplay(name);
     agToast('success', switchSource
         ? `已接入模型：${name}（对话补全源已切换为 Custom）。`
@@ -1300,6 +1312,8 @@ async function refreshStatusInner(seq, connectSeqGuard) {
     }
     state.status = parsed;
     state.statusError = null;
+    // 服务端已给出合法状态：契约外响应造成的停轮询解除，下次 pending 可自动恢复。
+    state.connectContractFailed = false;
     if (L.isAuthorized(parsed) && !state.quotaConflictHoldStatus
         && conflictSeq === state.quotaConflictSeq) {
         if (state.quotaBindingConflict) state.summaryError = null;
@@ -1519,7 +1533,8 @@ function renderStatus() {
     // 打开面板时自动恢复 /connect/status 轮询（终态由轮询自身停止）。已授权
     // 时重新发起连接（换账号/续期）state 仍是 authorized，因此还看服务端的
     // connect_pending——只认 state 会漏掉这类会话，approved 交付无人领取。
-    if ((value.state === 'pending' || value.connect_pending === true) && !state.connectPending) {
+    if ((value.state === 'pending' || value.connect_pending === true)
+        && !state.connectPending && !state.connectContractFailed) {
         startConnectPolling();
     }
     // G7：授权态周期刷新；其他状态清理 interval。
@@ -1701,6 +1716,7 @@ async function doConnect() {
     hideConnectLink();
     state.connectPending = true;
     clearConnectError();
+    state.connectContractFailed = false;
     state.connectStatus = null;
     state.connectFallback = false;
     renderStatus();
@@ -1797,9 +1813,14 @@ async function pollConnectOnceInner(seq) {
     }
     const parsed = L.parseConnectStatus(result.json);
     if (!parsed.ok) {
-        // 契约响应非法：fail-closed 停止轮询（不猜测状态）。
+        // 契约响应非法：fail-closed 停止轮询（不猜测状态）。用持久连接错误
+        // 顶住 renderStatus 的自动恢复——否则缓存的 pending 会立即重启轮询，
+        // 形成以网络往返为周期的紧循环，且错误提示同帧被“等待网页授权”覆盖。
         stopConnectPolling();
-        setConnectNote(`连接状态响应不符合契约（${parsed.reason}）。`);
+        state.connectContractFailed = true;
+        const message = `连接状态响应不符合契约（${parsed.reason}）。`;
+        setConnectError(message, 'connect');
+        setConnectNote(message);
         renderStatus();
         return;
     }
@@ -1820,6 +1841,9 @@ async function pollConnectOnceInner(seq) {
             : '已授权。已授权不等于已连接，模型连接状态以酒馆为准。');
         await refreshStatus(settledSeq);
         if (state.connectPollSeq !== settledSeq) return;
+        // /status 失败或给出非授权状态时，以 renderStatus 的结论为准：不能凭
+        // /connect/status 的 approved 结论把“已授权”和退出按钮写回去。
+        if (state.statusError || !state.status || !L.isAuthorized(state.status)) return;
         if (els) els.logoutButton.hidden = false;
         setConnectNote(parsed.value.username
             ? `已授权：${parsed.value.username}。已授权不等于已连接，模型连接状态以酒馆为准。`
