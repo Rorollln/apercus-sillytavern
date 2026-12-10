@@ -1988,6 +1988,75 @@ test('logout revokes an approved credential received but not yet written', async
     assert.equal(h.store.records.has('/u/alice'), false, '退出后不得留下绑定');
 });
 
+test('a failed revocation of a discarded approved never breaks the poll response', async () => {
+    let resolvePoll = null;
+    const gateway = makeGateway({
+        logoutError: true,
+        poll: () => new Promise((resolve) => { resolvePoll = resolve; }),
+    });
+    const h = buildCore({ gateway });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    const logoutPromise = call(h.core.handlers.logout, logoutReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    const polled = await pollPromise;
+    const logout = await logoutPromise;
+    assert.equal(logout.statusCode, 200);
+    assert.deepEqual(polled.json(), { status: 'invalid' });
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL]);
+});
+
+test('logout revokes both the envelope credential and an unclaimed approved, reporting partial failure', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    const h = buildCore({ gateway, writeGate });
+    h.store.records.set('/u/alice', {
+        loginCredential: 'cred_old',
+        key: BINDING_KEY,
+        username: 'alice',
+    });
+    // 信封凭据撤销成功、未落盘的 approved 凭据撤销失败：必须专程两条都尝试，
+    // 且 remote_revoked 如实报 false。
+    gateway.client.logout = async (credential) => {
+        gateway.calls.logout.push(credential);
+        if (credential === LOGIN_CREDENTIAL) throw new Error('revoke failed');
+        return { status: 'logged_out' };
+    };
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    const logoutPromise = call(h.core.handlers.logout, logoutReq());
+    await flush();
+    assert.deepEqual(gateway.calls.logout, ['cred_old', LOGIN_CREDENTIAL]);
+    releaseWrite();
+    const logout = await logoutPromise;
+    await pollPromise;
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().remote_revoked, false, '一条撤销失败不得报远端已撤销');
+});
+
 // ===== H12：logout 401 语义 =====
 
 test('H12: a gateway 401 on logout counts as already revoked (no "remote still valid" warning)', async () => {

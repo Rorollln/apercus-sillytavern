@@ -1010,6 +1010,11 @@ function createCore(deps) {
         const session = connectSessions.get(root);
         if (!session) return null;
         if (now() >= session.expiresAtMs) {
+            // 过期会话里已取到但未落盘的 approved 凭据同样撤销，别留孤儿。
+            if (session.approved) {
+                revokeAbandonedCredential(session.approved.loginCredential);
+                session.approved = null;
+            }
             connectSessions.delete(root);
             // 会话自然过期也是一次「连接没收尾」，但那笔失败判定推迟到本次
             // 调用者收尾时做（`/connect` 与 `/connect/status` 的 finally 都调
@@ -1300,6 +1305,12 @@ function createCore(deps) {
                     invalidationClearing.delete(root);
                 }
             }
+        }
+        // 登录失效清理同样要撤销该会话里未落盘的 approved 凭据（它可能刚签发）。
+        const invalidatedSession = connectSessions.get(root) || null;
+        if (invalidatedSession && invalidatedSession.approved) {
+            revokeAbandonedCredential(invalidatedSession.approved.loginCredential);
+            invalidatedSession.approved = null;
         }
         connectSessions.delete(root);
         connectStarting.delete(root);
@@ -2057,8 +2068,7 @@ function createCore(deps) {
         if (typeof loginCredential !== 'string' || loginCredential.length === 0) return;
         try {
             const pending = gatewayClient.logout(loginCredential);
-            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-        } catch {
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});        } catch {
             // 撤销失败不影响丢弃流程。
         }
     }
@@ -2171,7 +2181,10 @@ function createCore(deps) {
         }
         session.writeFailures += 1;
         if (session.writeFailures >= APPROVED_WRITE_MAX_ATTEMPTS) {
+            // 重试耗尽：这条取件不会再落盘，撤销刚签发的凭据。
+            const abandoned = session.approved;
             session.approved = null;
+            if (abandoned) revokeAbandonedCredential(abandoned.loginCredential);
             if (connectSessions.get(directories.root) === session) {
                 connectSessions.delete(directories.root);
             }
@@ -2550,20 +2563,24 @@ function createCore(deps) {
             const priorMarker = connectInvalidFor(root);
             const priorLoginInvalid = priorMarker !== null
                 && priorMarker.reason === LOGIN_INVALID_REASON;
-            const record = await readBindingRecordFor(directories);
+            // 用三态读：读盘失败不能折叠成「没有信封凭据」——否则只撤销了
+            // 未落盘的 approved，却对 UI 报 remote_revoked:true，信封里的凭据
+            // 从未被撤销。
+            const { readFailed: recordReadFailed, record } = await readBindingRecordDetailed(directories);
             // 撤销信封里的凭据 + logout 前刚取到但未落盘的 approved 凭据（去重）。
-            // 全部撤销成功才报 remote_revoked:true；任何一条失败如实报 false，
-            // 让 UI 保留「远端可能仍有效」的提示。
+            // 并行撤销，避免两条 8 秒超时串行超过 UI 的 10 秒请求超时。
+            // 全部撤销成功且信封确已读到才报 remote_revoked:true。
             const credentials = [];
             if (record && record.loginCredential) credentials.push(record.loginCredential);
             if (abandonedApproved && abandonedApproved !== (record && record.loginCredential)) {
                 credentials.push(abandonedApproved);
             }
-            let remoteRevoked = credentials.length > 0;
-            for (const credential of credentials) {
-                try {
-                    await gatewayClient.logout(credential);
-                } catch {
+            let remoteRevoked = credentials.length > 0 && !recordReadFailed;
+            if (credentials.length > 0) {
+                const results = await Promise.allSettled(
+                    credentials.map((credential) => gatewayClient.logout(credential)),
+                );
+                if (results.some((result) => result.status === 'rejected')) {
                     // 单条失败不阻止本地清理（门户 revoke-all 可兜底）。
                     remoteRevoked = false;
                 }
