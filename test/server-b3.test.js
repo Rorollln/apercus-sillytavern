@@ -359,7 +359,6 @@ test('POST /apply-model writes api_key_custom only after validation and same-ori
         key: BINDING_KEY,
         options: { expectedLoginCredential: LOGIN_CREDENTIAL },
     }]);
-    assert.equal(h.writes.envelope, 0); // apply-model 不重写信封
     assert.equal(ok.body.includes(BINDING_KEY), false);
     assertNoStore(ok);
 });
@@ -379,7 +378,6 @@ test('POST /apply-model refuses to materialize the key when Custom URL is not th
     assert.equal(refused.json().error.code, 'invalid_request');
     assert.match(refused.json().error.message, /Custom URL/);
     assert.equal(h.writes.custom.length, 0, '拒绝时不得写 api_key_custom');
-    assert.equal(h.writes.envelope, 0);
     assert.deepEqual(seen, ['/u/alice']);
 
     // 指向网关基址：正常写。

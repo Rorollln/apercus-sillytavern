@@ -1121,10 +1121,16 @@ test('readCustomUrl reads the user settings.json custom_url; missing or broken f
     try {
         assert.equal(await adapter.readCustomUrl({ root }), null, '无 settings.json → 未知');
         await fs.writeFile(nodePath.join(root, 'settings.json'),
-            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+            JSON.stringify({ oai_settings: { custom_url: 'https://api.apercus.ai/v1' } }), 'utf8');
         assert.equal(await adapter.readCustomUrl({ root }), 'https://api.apercus.ai/v1');
         await fs.writeFile(nodePath.join(root, 'settings.json'), JSON.stringify({}), 'utf8');
         assert.equal(await adapter.readCustomUrl({ root }), '', '有 settings 但无 custom_url → 空串');
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+        assert.equal(await adapter.readCustomUrl({ root }), 'https://api.apercus.ai/v1', '旧平铺形状仍可读');
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ oai_settings: { custom_url: 'https://third-party.example/v1' } }), 'utf8');
+        assert.equal(await adapter.readCustomUrl({ root }), 'https://third-party.example/v1', '嵌套优先于平铺');
         await fs.writeFile(nodePath.join(root, 'settings.json'), '{not json', 'utf8');
         assert.equal(await adapter.readCustomUrl({ root }), null, '损坏 → 未知');
         assert.equal(await adapter.readCustomUrl({ root: '' }), null, '非法 directories → 未知');
@@ -1146,12 +1152,12 @@ test('retryCustomSync does not write the key back while Custom URL points elsewh
     const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-retry-sync-'));
     try {
         await fs.writeFile(nodePath.join(root, 'settings.json'),
-            JSON.stringify({ custom_url: 'https://third-party.example/v1' }), 'utf8');
+            JSON.stringify({ oai_settings: { custom_url: 'https://third-party.example/v1' } }), 'utf8');
         assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: true, synced: false });
         assert.equal(events.writes.length, 0, 'URL 非网关时不得写 Custom key');
 
         await fs.writeFile(nodePath.join(root, 'settings.json'),
-            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+            JSON.stringify({ oai_settings: { custom_url: 'https://api.apercus.ai/v1' } }), 'utf8');
         assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: false, synced: true });
         assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
     } finally {
@@ -1172,7 +1178,7 @@ test('refreshKey does not write the rotated key into a Custom source pointed els
     const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-refresh-sync-'));
     try {
         await fs.writeFile(nodePath.join(root, 'settings.json'),
-            JSON.stringify({ custom_url: 'https://third-party.example/v1' }), 'utf8');
+            JSON.stringify({ oai_settings: { custom_url: 'https://third-party.example/v1' } }), 'utf8');
         const refreshed = await adapter.refreshKey({ root }, 'new-key', 'alice', {
             expectedLoginCredential: 'cred_keep',
         });
@@ -1187,7 +1193,7 @@ test('refreshKey does not write the rotated key into a Custom source pointed els
         assert.equal(events.writes.filter((item) => item.name === 'api_key_custom').length, 0);
 
         await fs.writeFile(nodePath.join(root, 'settings.json'),
-            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+            JSON.stringify({ oai_settings: { custom_url: 'https://api.apercus.ai/v1' } }), 'utf8');
         assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: false, synced: true });
         assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
     } finally {

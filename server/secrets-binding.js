@@ -641,7 +641,12 @@ function createSecretBindingAdapter(options) {
             const raw = await fs.readFile(path.join(directories.root, 'settings.json'), 'utf8');
             const parsed = JSON.parse(raw);
             if (!parsed || typeof parsed !== 'object') return null;
-            return typeof parsed.custom_url === 'string' ? parsed.custom_url : '';
+            // ST 1.17/1.19 的 settings.json 把 Custom 源 URL 放在 oai_settings 下
+            // （已对 1.19.1 实机文件核对）；顶层平铺只是旧 fixture 的形状。
+            const settings = parsed.oai_settings && typeof parsed.oai_settings === 'object'
+                ? parsed.oai_settings
+                : parsed;
+            return typeof settings.custom_url === 'string' ? settings.custom_url : '';
         } catch {
             return null;
         }

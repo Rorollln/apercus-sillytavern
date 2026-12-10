@@ -268,6 +268,16 @@ function flush(times) {
     return chain;
 }
 
+// 探活链路是 fire-and-forget：固定 tick 数在并发负载下会偶发不够，
+// 改为轮询条件（仍有上限，失败时给出可读原因）。
+async function waitFor(predicate, label) {
+    for (let index = 0; index < 500; index += 1) {
+        if (predicate()) return;
+        await new Promise((done) => setImmediate(done));
+    }
+    assert.fail(`等待超时：${label || '条件未满足'}`);
+}
+
 // ===== POST /connect =====
 
 test('connect requires a user (401), same-origin write, and returns only status + authorize_url', async () => {
@@ -1118,8 +1128,72 @@ test('H3: /status self-heals a new envelope with an old plugin Custom value (rea
     failCustomSync = false;
     const status = await call(core.handlers.status, plainStatusReq());
     assert.equal(status.json().state, 'authorized');
-    await flush();
+    await waitFor(() => store.api_key_custom === NEW_KEY, 'Custom 同步自愈');
     assert.equal(store.api_key_custom, NEW_KEY);
+});
+
+test('apply-model accepts the real ST settings shape (oai_settings.custom_url)', async () => {
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const nodePath = require('node:path');
+    const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-apply-shape-'));
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1,
+            login_credential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        }),
+    };
+    class Manager {
+        async readSecret(name) {
+            return Object.hasOwn(store, name) ? store[name] : null;
+        }
+        async writeSecret(name, value) {
+            store[name] = value;
+            return 1;
+        }
+        async deleteSecret(name) { delete store[name]; }
+        getAllSecrets() {
+            const snapshot = {};
+            for (const [name, value] of Object.entries(store)) {
+                snapshot[name] = [{ id: name, value, label: 'x', active: true }];
+            }
+            return snapshot;
+        }
+    }
+    try {
+        // ST 1.17/1.19 的真实形状：Custom URL 在 oai_settings 下（顶层平铺不算）。
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ oai_settings: { custom_url: 'https://api.apercus.ai/v1' } }), 'utf8');
+        const adapter = createSecretBindingAdapter({
+            stRoot: 'x',
+            secretManagerLoader: async () => Manager,
+        });
+        const core = createCore({
+            readBinding: adapter.readBinding,
+            readBindingState: adapter.readBindingState,
+            writeBinding: adapter.writeBinding,
+            clearBinding: adapter.clearBinding,
+            refreshKey: adapter.refreshKey,
+            writeCustomSourceKey: adapter.writeCustomSourceKey,
+            readCustomUrl: adapter.readCustomUrl,
+            clearCustomSourceKey: adapter.clearCustomSourceKey,
+            retryCustomSync: adapter.retryCustomSync,
+            gatewayClient: makeGateway().client,
+        });
+        const applied = await call(core.handlers.applyModel, {
+            method: 'POST',
+            url: '/api/plugins/apercus-gateway/apply-model',
+            headers: { host: 'localhost:8000', origin: 'http://localhost:8000' },
+            user: { directories: { root } },
+            body: { model: 'model-a', switchSource: true },
+        });
+        assert.equal(applied.statusCode, 200, applied.body);
+        assert.equal(store.api_key_custom, BINDING_KEY);
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
 });
 
 test('plan 401 with a failing me/key or refresh stays 502 binding_invalidated without a retry loop', async () => {
@@ -1534,9 +1608,9 @@ test('login probe compares me/key with the envelope and refreshes it plus the pl
     });
     assert.equal(result.json().state, 'authorized');
     // 等探活链路（fetchMeKey → refreshKey 信封 + Custom）跑完。
-    for (let index = 0; index < 8; index += 1) {
-        await new Promise((resolve) => setImmediate(resolve));
-    }
+    await waitFor(() => gateway.calls.meKey.length === 1
+        && JSON.parse(store.apercus_gateway).key === NEW_KEY
+        && store.api_key_custom.some((entry) => entry.active && entry.value === NEW_KEY), '探活刷新');
     assert.deepEqual(gateway.calls.meKey, [LOGIN_CREDENTIAL]);
     const envelope = JSON.parse(store.apercus_gateway);
     assert.equal(envelope.key, NEW_KEY);
