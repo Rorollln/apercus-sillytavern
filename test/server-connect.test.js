@@ -2027,11 +2027,19 @@ test('logout revokes both the envelope credential and an unclaimed approved, rep
         key: BINDING_KEY,
         username: 'alice',
     });
-    // 信封凭据撤销成功、未落盘的 approved 凭据撤销失败：必须专程两条都尝试，
-    // 且 remote_revoked 如实报 false。
+    // 信封凭据（第一条）撤销失败、未落盘的 approved（第二条）撤销成功：
+    // 必须两条都尝试（失败后不得短路），且 remote_revoked 如实报 false。
+    // barrier 保证两条调用都必须进入：顺序实现里第一条会卡住，barrierCount
+    // 到不了 2，用例会以可读断言失败而不是靠同步结算的假并行通过。
+    let barrierCount = 0;
+    let releaseBarrier = null;
+    const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
     gateway.client.logout = async (credential) => {
         gateway.calls.logout.push(credential);
-        if (credential === LOGIN_CREDENTIAL) throw new Error('revoke failed');
+        barrierCount += 1;
+        if (barrierCount === 2) releaseBarrier();
+        await barrier;
+        if (credential === 'cred_old') throw new Error('revoke failed');
         return { status: 'logged_out' };
     };
     await call(h.core.handlers.connect, connectReq());
@@ -2049,12 +2057,47 @@ test('logout revokes both the envelope credential and an unclaimed approved, rep
     await flush();
     const logoutPromise = call(h.core.handlers.logout, logoutReq());
     await flush();
+    for (let index = 0; index < 20 && barrierCount < 2; index += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    const bothEntered = barrierCount === 2;
+    releaseBarrier();
+    assert.equal(bothEntered, true, '两条凭据必须并行撤销');
     assert.deepEqual(gateway.calls.logout, ['cred_old', LOGIN_CREDENTIAL]);
     releaseWrite();
     const logout = await logoutPromise;
     await pollPromise;
     assert.equal(logout.statusCode, 200);
     assert.equal(logout.json().remote_revoked, false, '一条撤销失败不得报远端已撤销');
+});
+
+test('session TTL expiry during an approved write does not invalidate the written credential', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    const h = buildCore({ gateway, writeGate });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    // 写入窗口内会话 TTL 到期：过期清理不得撤销正在写的凭据。
+    h.tick(16 * 60 * 1000);
+    await call(h.core.handlers.status, plainStatusReq());
+    releaseWrite();
+    const polled = await pollPromise;
+    assert.deepEqual(polled.json(), { status: 'authorized', username: 'alice' });
+    assert.equal(h.store.records.get('/u/alice').loginCredential, LOGIN_CREDENTIAL);
+    assert.deepEqual(h.gateway.calls.logout, [], '写入窗口内的过期清理不得撤销凭据');
 });
 
 // ===== H12：logout 401 语义 =====

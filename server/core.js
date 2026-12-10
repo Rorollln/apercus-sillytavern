@@ -1011,7 +1011,9 @@ function createCore(deps) {
         if (!session) return null;
         if (now() >= session.expiresAtMs) {
             // 过期会话里已取到但未落盘的 approved 凭据同样撤销，别留孤儿。
-            if (session.approved) {
+            // 正在写库的会话不在这里动：写流程持有 approved 局部快照，成功后
+            // 凭据已落库有效；失败路径由重试/耗尽分支收口。
+            if (!session.writeInFlight && session.approved) {
                 revokeAbandonedCredential(session.approved.loginCredential);
                 session.approved = null;
             }
@@ -2078,6 +2080,10 @@ function createCore(deps) {
     async function writeApprovedFor(directories, session, expectedEpoch) {
         if (session.writeInFlight || !session.approved) return 'pending';
         const root = directories.root;
+        // 写流程用局部快照：TTL/失效清理可能在写期间把 session.approved 置空，
+        // 回读比对不能再依赖那个可变字段（否则 TypeError 被吞成 failed，而
+        // 信封里可能已写入刚被撤销的凭据）。
+        const approved = session.approved;
         // H11：会话必须仍是该 root 的当前会话，且会话创建世代未变；logout
         // 在 bumpEpoch 后同步摘除会话，任何迟到 approved 结果一律丢弃。
         const mapCurrent = connectSessions.get(root) === session;
@@ -2120,7 +2126,7 @@ function createCore(deps) {
                 let rawResult = false;
                 try {
                     rawResult = writeBinding
-                        ? await writeBinding(directories, session.approved)
+                        ? await writeBinding(directories, approved)
                         : false;
                 } catch {
                     rawResult = null;
@@ -2132,9 +2138,9 @@ function createCore(deps) {
                 if (!written) return 'failed';
                 const after = await readBindingRecordFor(directories);
                 if (!after
-                    || after.loginCredential !== session.approved.loginCredential
-                    || after.key !== session.approved.key
-                    || after.username !== session.approved.username) {
+                    || after.loginCredential !== approved.loginCredential
+                    || after.key !== approved.key
+                    || after.username !== approved.username) {
                     // 写后回读不一致：落库内容不是本次取件（视为冲突，不报授权）。
                     return 'conflict';
                 }
@@ -2244,7 +2250,7 @@ function createCore(deps) {
             }
 
             // approved 已取到但密钥库写失败：每次 status 重试写入，不重新 poll。
-            if (session.approved) {
+            if (!session.writeInFlight && session.approved) {
                 const approvedUsername = session.approved.username;
                 const written = await writeApprovedFor(directories, session, handlerEpoch);
                 if (written === 'written') {
@@ -2578,7 +2584,10 @@ function createCore(deps) {
             let remoteRevoked = credentials.length > 0 && !recordReadFailed;
             if (credentials.length > 0) {
                 const results = await Promise.allSettled(
-                    credentials.map((credential) => gatewayClient.logout(credential)),
+                    // 包一层：注入的 logout 若非 async 并同步抛错，不能让整个
+                    // logoutHandler 500 跳过本地清理。
+                    credentials.map((credential) => Promise.resolve()
+                        .then(() => gatewayClient.logout(credential))),
                 );
                 if (results.some((result) => result.status === 'rejected')) {
                     // 单条失败不阻止本地清理（门户 revoke-all 可兜底）。
