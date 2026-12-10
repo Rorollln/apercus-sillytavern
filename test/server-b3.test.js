@@ -151,6 +151,7 @@ function buildCore(overrides) {
             ? async () => ({ known: true, present: false })
             : options.hasCustomSourceEntries,
         retryCustomSync: options.retryCustomSync,
+        readCustomUrl: options.readCustomUrl,
         gatewayClient: gateway.client,
         fetchImpl: options.fetchImpl || (async () => ({ status: 200, body: new ReadableStream({ start(controller) { controller.close(); } }) })),
         now: () => clock,
@@ -361,6 +362,46 @@ test('POST /apply-model writes api_key_custom only after validation and same-ori
     assert.equal(h.writes.envelope, 0); // apply-model 不重写信封
     assert.equal(ok.body.includes(BINDING_KEY), false);
     assertNoStore(ok);
+});
+
+test('POST /apply-model refuses to materialize the key when Custom URL is not the gateway base', async () => {
+    const seen = [];
+    const h = buildCore({
+        readCustomUrl: async (directories) => {
+            seen.push(directories.root);
+            return 'https://third-party.example/v1';
+        },
+    });
+    h.store.set('/u/alice', makeAuthRecord());
+
+    const refused = await call(h.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
+    assert.equal(refused.statusCode, 422);
+    assert.equal(refused.json().error.code, 'invalid_request');
+    assert.match(refused.json().error.message, /Custom URL/);
+    assert.equal(h.writes.custom.length, 0, '拒绝时不得写 api_key_custom');
+    assert.equal(h.writes.envelope, 0);
+    assert.deepEqual(seen, ['/u/alice']);
+
+    // 指向网关基址：正常写。
+    const gatewayTarget = buildCore({ readCustomUrl: async () => 'https://api.apercus.ai/v1' });
+    gatewayTarget.store.set('/u/alice', makeAuthRecord());
+    const ok = await call(gatewayTarget.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
+    assert.equal(ok.statusCode, 200);
+    assert.equal(gatewayTarget.writes.custom.length, 1);
+
+    // settings 不可读（null）按“无法判定”放行，不把读失败当攻击。
+    const unknownTarget = buildCore({ readCustomUrl: async () => null });
+    unknownTarget.store.set('/u/alice', makeAuthRecord());
+    const unknown = await call(unknownTarget.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
+    assert.equal(unknown.statusCode, 200);
+    assert.equal(unknownTarget.writes.custom.length, 1);
+});
+
+test('POST /apply-model keeps working when no readCustomUrl dependency is wired', async () => {
+    const h = buildCore();
+    h.store.set('/u/alice', makeAuthRecord());
+    const ok = await call(h.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
+    assert.equal(ok.statusCode, 200);
 });
 
 test('POST /apply-model maps fully-unwritten vs unknown/partial Custom writes (G1)', async () => {

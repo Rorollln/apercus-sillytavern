@@ -1111,3 +1111,50 @@ test('backfill refuses when the credential was swapped away', async () => {
     assert.equal(result, '');
     assert.equal(JSON.parse(store.apercus_gateway).auth_generation, undefined);
 });
+
+test('readCustomUrl reads the user settings.json custom_url; missing or broken files are unknown', async () => {
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const nodePath = require('node:path');
+    const adapter = createSecretBindingAdapter({ stRoot: 'irrelevant', secretManagerLoader: async () => null });
+    const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-custom-url-'));
+    try {
+        assert.equal(await adapter.readCustomUrl({ root }), null, '无 settings.json → 未知');
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+        assert.equal(await adapter.readCustomUrl({ root }), 'https://api.apercus.ai/v1');
+        await fs.writeFile(nodePath.join(root, 'settings.json'), JSON.stringify({}), 'utf8');
+        assert.equal(await adapter.readCustomUrl({ root }), '', '有 settings 但无 custom_url → 空串');
+        await fs.writeFile(nodePath.join(root, 'settings.json'), '{not json', 'utf8');
+        assert.equal(await adapter.readCustomUrl({ root }), null, '损坏 → 未知');
+        assert.equal(await adapter.readCustomUrl({ root: '' }), null, '非法 directories → 未知');
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});
+
+test('retryCustomSync does not write the key back while Custom URL points elsewhere', async () => {
+    const fs = require('node:fs/promises');
+    const os = require('node:os');
+    const nodePath = require('node:path');
+    const store = {
+        apercus_gateway: envelope('new-key', 'alice', 'cred_keep', ['old-key']),
+        api_key_custom: customList({ id: 1, value: 'old-key', active: true }),
+    };
+    const { Manager, events } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-retry-sync-'));
+    try {
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://third-party.example/v1' }), 'utf8');
+        assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: true, synced: false });
+        assert.equal(events.writes.length, 0, 'URL 非网关时不得写 Custom key');
+
+        await fs.writeFile(nodePath.join(root, 'settings.json'),
+            JSON.stringify({ custom_url: 'https://api.apercus.ai/v1' }), 'utf8');
+        assert.deepEqual(await adapter.retryCustomSync({ root }), { pending: false, synced: true });
+        assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});

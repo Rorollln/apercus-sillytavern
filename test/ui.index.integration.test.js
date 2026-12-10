@@ -269,6 +269,9 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/status`) {
         statusCalls += 1;
         fetchEvents.push('/status');
+        if (queryFixtures.statusFail) {
+            return jsonError(queryFixtures.statusFail, 'upstream_unavailable', 'status failed');
+        }
         if (queryFixtures.statusDeferred) {
             const deferred = queryFixtures.statusDeferred.shift();
             if (deferred) {
@@ -287,6 +290,13 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/connect/status`) {
         connectStatusCalls += 1;
         fetchEvents.push('/connect/status');
+        if (queryFixtures.connectStatusDeferred) {
+            const deferred = queryFixtures.connectStatusDeferred.shift();
+            if (deferred) {
+                await deferred.promise;
+                return jsonResponse(200, deferred.value || { status: 'pending' });
+            }
+        }
         const next = connectStatusQueue.shift();
         if (next) return jsonResponse(200, next);
         return jsonResponse(200, queryFixtures.connectStatusValue || { status: 'pending' });
@@ -471,7 +481,7 @@ async function loadUiModule() {
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
-        + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, openPanel, '
+        + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
         + 'pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
@@ -2289,6 +2299,74 @@ test('W1: an authorized status with a live reconnect session resumes polling aft
     await mod.pollConnectOnce();
     await settle();
     assert.equal(mod.state.connectPolling, false);
+});
+
+test('quick status button announces pending authorization separately from authorized', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    assert.match(mod.els.quick.getAttribute('aria-label'), /等待网页授权/);
+    mod.stopConnectPolling();
+
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.match(mod.els.quick.getAttribute('aria-label'), /已授权/);
+});
+
+test('status failure resets the login button left disabled by an in-flight logout', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+
+    mod.state.connectPending = true;
+    mod.state.logoutPending = true;
+    mod.renderStatus();
+    assert.equal(mod.els.loginButton.disabled, true);
+    assert.ok(mod.els.loginNote.textContent.includes('正在退出登录'));
+
+    // /logout 已返回（服务端状态尚未确认），随后这次 /status 失败。
+    mod.state.connectPending = false;
+    mod.state.logoutPending = false;
+    queryFixtures.statusFail = 502;
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.loginButton.disabled, false, '失败分支必须复位按钮');
+    assert.equal(mod.els.loginButton.textContent, '连接 Apercus');
+
+    // 恢复健康状态，避免 statusError 污染后续用例（本文件用例共享同一模块实例）。
+    queryFixtures.statusFail = 0;
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
+test('a stale connect poll response cannot terminate a newer polling session', async () => {
+    resetAll();
+    const stale = makeDeferred();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    queryFixtures.connectStatusDeferred = [{ promise: stale.promise, value: { status: 'authorized', username: 'alice' } }];
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(mod.state.connectPolling, true);
+
+    // 会话切换：logout/换绑后同一标签重新发起连接（stop → start）。
+    mod.stopConnectPolling();
+    mod.startConnectPolling();
+    await settle();
+
+    stale.resolve();
+    await settle();
+    assert.equal(mod.state.connectPolling, true, '旧会话的 authorized 不得停掉新会话');
+    assert.equal(mod.state.status.value.state, 'pending', '旧响应不得改写状态');
+    mod.stopConnectPolling();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
 });
 
 test('G1: custom_source_write_partial keeps the gateway URL and marks the key state unknown', async () => {

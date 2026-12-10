@@ -22,6 +22,8 @@ const { BINDING_NAMESPACE, normalizeCustomKeys, isValidBindingKey } = require('.
 
 const PORTAL_ORIGIN = 'https://gateway.apercus.ai';
 const DATA_ORIGIN = 'https://api.apercus.ai';
+// Custom 源应指向的数据面基址（与 UI 写入的 custom_url 同值）。
+const GATEWAY_CUSTOM_BASE_URL = `${DATA_ORIGIN}/v1`;
 // v3 连接记录命名空间（信封 {"version":1,"login_credential","key","username"}）。
 const BINDING_SECRET_KEY = BINDING_NAMESPACE;
 
@@ -82,6 +84,9 @@ const MESSAGE_TIMEOUT = '网关响应超时，请稍后重试。';
 const MESSAGE_INVALID = '网关返回了无法识别的响应。';
 const MESSAGE_INTERNAL = '网关插件内部错误。';
 const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，模型接入未应用。';
+// 安全前置：ST 的 Custom provider 按请求体里的 custom_url 带 api_key_custom
+// 出站，写入前必须确认用户当前设置指向网关基址（详见 applyModelHandler）。
+const MESSAGE_CUSTOM_TARGET_NOT_GATEWAY = '酒馆 Custom URL 当前未指向网关基址（https://api.apercus.ai/v1），已拒绝写入网关 key；请先把 Custom URL 设回网关基址再试。';
 const MESSAGE_CUSTOM_WRITE_PARTIAL = '网关 key 的 Custom 源写入未完成，结果不确定；请重试，或退出登录清理后再试。';
 const MESSAGE_LOGOUT_LOCAL_CLEAR_FAILED = '退出登录时本地凭据清理失败；请重试，或到门户“退出所有酒馆插件”兜底。';
 const MESSAGE_HOST_NOT_ALLOWED = '请求 Host 不在允许列表。';
@@ -215,6 +220,7 @@ function bindingInvalidated() { return new GatewayError(502, 'binding_invalidate
 function upstreamTimeout() { return new GatewayError(504, 'upstream_timeout', MESSAGE_TIMEOUT); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
+function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
 function customSourceWritePartial() { return new GatewayError(502, 'custom_source_write_partial', MESSAGE_CUSTOM_WRITE_PARTIAL); }
 function logoutLocalClearFailed() { return new GatewayError(502, 'logout_local_clear_failed', MESSAGE_LOGOUT_LOCAL_CLEAR_FAILED); }
 
@@ -841,6 +847,11 @@ function createCore(deps) {
     // fail-closed 返回 502 custom_source_write_failed。
     const writeCustomSourceKey = deps && typeof deps.writeCustomSourceKey === 'function'
         ? deps.writeCustomSourceKey
+        : null;
+    // 安全前置读（可选）：用户当前 settings.json 的 custom_url。缺省时不做
+    // 来源校验（测试/旧装配）；生产装配由 secrets-binding 适配器提供。
+    const readCustomUrl = deps && typeof deps.readCustomUrl === 'function'
+        ? deps.readCustomUrl
         : null;
     // F11 运行时清理：UI 在预设切换/生成设置就绪时发现 custom_url 指向非网关域，
     // 调 /release-custom-key 清掉插件自有 Custom 条目（按信封归属）。
@@ -2685,6 +2696,29 @@ function createCore(deps) {
                 if (!writeCustomSourceKey) {
                     return { ok: false, conflict: false, known: true, customWritten: false, envelopeWritten: false };
                 }
+                // 安全前置：api_key_custom 会被 ST 的 Custom provider 按请求体里的
+                // custom_url 带出站。写入前确认用户当前设置确实指向网关基址——
+                // 挡住「Custom URL 还指着第三方就把网关 key 物化进去」的误配与
+                // 顺手利用（同源脚本仍可先改设置再调本路由，根治靠代理生成/
+                // ST 上游不信请求体，见 PR #3 复审）。settings 不可读（null）时
+                // 按“无法判定”放行，避免把读失败当成攻击。
+                if (readCustomUrl) {
+                    let customTarget = null;
+                    try {
+                        customTarget = await readCustomUrl(directories);
+                    } catch {
+                        customTarget = null;
+                    }
+                    if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_BASE_URL) {
+                        return {
+                            ok: false,
+                            customTarget: true,
+                            known: true,
+                            customWritten: false,
+                            envelopeWritten: false,
+                        };
+                    }
+                }
                 let normalized;
                 try {
                     normalized = normalizeCustomWriteResult(await writeCustomSourceKey(
@@ -2723,6 +2757,7 @@ function createCore(deps) {
             // 才能按 409 让 UI 安全回滚 URL；只要已知任一写入或结果未知（例如
             // 适配器先写归属后 epoch 变化），一律按 partial 502——写后不得把
             // 已发生的副作用谎报成“未接入、可回滚”。
+            if (outcome.customTarget) throw customTargetMismatch();
             if (outcome.conflict) {
                 const fullyUnwritten = outcome.known === true
                     && outcome.customWritten === false

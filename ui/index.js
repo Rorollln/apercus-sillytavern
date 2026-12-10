@@ -60,8 +60,14 @@ const state = {
     contextMeter: { used: null, max: null },
     wasAuthorized: false,
     connectPending: false,
+    // 退出登录在途：与连接共用 connectPending 的互斥语义，但提示文案要分开
+    //（复用会让登录区在退出时显示“正在发起连接…”）。
+    logoutPending: false,
     connectPolling: false,
     connectPollInFlight: false,
+    // 轮询会话序号：start/stop 各自增一次。在途响应回来时序号已变，说明它属于
+    // 上一次会话（logout、另一标签换绑、重新发起连接），不得应用其结果。
+    connectPollSeq: 0,
     connectPollTimer: null,
     connectStatus: null,
     connectError: null,
@@ -1337,10 +1343,16 @@ function renderStatus() {
         }
         els.loginNote.textContent = '尚未取得后端状态；连接请求可能直接返回错误。';
         els.logoutButton.hidden = true;
+        // 状态失败分支同样要复位按钮：doLogout 会把登录按钮置成 disabled
+        //「正在连接…」，若这里不复位、又恰好赶上 /status 失败，按钮会一直卡死。
+        els.loginButton.textContent = state.connectPending && !state.logoutPending ? '正在连接…' : '连接 Apercus';
+        els.loginButton.disabled = state.connectPending;
+        els.logoutButton.disabled = state.connectPending;
         state.wasAuthorized = false;
         // 状态读失败不能永久停表：停掉的话一次网络抖动就让「换绑发现」彻底
         // 失效，防护形同不存在。这里保留周期（下次展开也会重建），只把本轮
         // 的渲染降级。
+        ensureStatusRefresh(true);
         state.summary = null;
         state.summaryGeneration = '';
         state.summaryError = null;
@@ -1440,7 +1452,7 @@ function renderStatus() {
     // 重点「连接」。清除动作放在 refreshStatusInner 里（拿到服务端确认后），
     // 这里只负责显示；退出登录的失败提示有自己的生命周期，不在此清除。
     if (state.connectPending) {
-        els.loginNote.textContent = '正在发起连接…';
+        els.loginNote.textContent = state.logoutPending ? '正在退出登录…' : '正在发起连接…';
     } else if (state.connectPolling) {
         els.loginNote.textContent = '已打开网关授权页，等待网页授权…';
     } else if (state.connectError) {
@@ -1458,7 +1470,7 @@ function renderStatus() {
     } else {
         els.loginNote.textContent = '尚未连接 Apercus 网关。';
     }
-    els.loginButton.textContent = state.connectPending ? '正在连接…' : '连接 Apercus';
+    els.loginButton.textContent = state.connectPending && !state.logoutPending ? '正在连接…' : '连接 Apercus';
     els.loginButton.disabled = state.connectPending;
     // G10：只有本地清理不完整时才会显示退出重试入口。清理已确认成功
     // （local_cleared/custom_cleared=true）时重试 logout 只会因无信封的
@@ -1525,14 +1537,22 @@ function setQueryButtonsDisabled(disabled) {
 
 function updateQuick() {
     if (!els || !els.quick) return;
-    const kind = els.dot && els.dot.className.includes('ag-dot-ok')
-        ? 'ok'
-        : els.dot && els.dot.className.includes('ag-dot-warn')
-            ? 'warn'
-            : els.dot && els.dot.className.includes('ag-dot-error') ? 'error' : 'unknown';
+    // pending（等网页授权）与 authorized 共用 warn 圆点，但读屏文案必须区分：
+    // 按圆点推断会把「等待网页授权」读成「已授权」。
+    const linkState = state.status && state.status.value && typeof state.status.value.state === 'string'
+        ? state.status.value.state
+        : '';
+    const kind = linkState === 'pending'
+        ? 'pending'
+        : els.dot && els.dot.className.includes('ag-dot-ok')
+            ? 'ok'
+            : els.dot && els.dot.className.includes('ag-dot-warn')
+                ? 'authorized'
+                : els.dot && els.dot.className.includes('ag-dot-error') ? 'error' : 'unknown';
     const labels = {
         ok: 'Apercus Gateway：酒馆已连接',
-        warn: 'Apercus Gateway：已授权，酒馆连接状态未知',
+        authorized: 'Apercus Gateway：已授权，酒馆连接状态未知',
+        pending: 'Apercus Gateway：等待网页授权',
         error: 'Apercus Gateway：未连接或登录已失效',
         unknown: 'Apercus Gateway：状态未知',
     };
@@ -1542,6 +1562,10 @@ function updateQuick() {
 
 function stopConnectPolling() {
     state.connectPolling = false;
+    // 序号自增作废在途响应；复位 in-flight 让下一次会话立即可轮询（旧请求的
+    // finally 会因序号不符而不碰新会话的标记）。
+    state.connectPollSeq += 1;
+    state.connectPollInFlight = false;
     if (state.connectPollTimer !== null) {
         window.clearInterval(state.connectPollTimer);
         state.connectPollTimer = null;
@@ -1553,6 +1577,7 @@ function stopConnectPolling() {
 function startConnectPolling() {
     if (state.connectPolling) return;
     state.connectPolling = true;
+    state.connectPollSeq += 1;
     if (state.connectPollTimer !== null) {
         window.clearInterval(state.connectPollTimer);
         state.connectPollTimer = null;
@@ -1735,18 +1760,30 @@ async function doConnect() {
 async function pollConnectOnce() {
     if (!state.connectPolling || state.connectPollInFlight) return;
     state.connectPollInFlight = true;
+    const seq = state.connectPollSeq;
     try {
-        await pollConnectOnceInner();
+        await pollConnectOnceInner(seq);
     } finally {
-        state.connectPollInFlight = false;
+        // 只清自己这一次：stop/start 之后的旧请求不得把新会话的 in-flight 复位。
+        if (seq === state.connectPollSeq) state.connectPollInFlight = false;
     }
 }
 
-async function pollConnectOnceInner() {
-    if (!state.connectPolling) return;
+async function pollConnectOnceInner(seq) {
+    if (!state.connectPolling || seq !== state.connectPollSeq) return;
     const result = await request('/connect/status');
-    if (!state.connectPolling) return;
+    // await 期间可能已 stop（logout/换绑）或重启轮询：旧响应一律丢弃。
+    if (!state.connectPolling || seq !== state.connectPollSeq) return;
     if (!result.ok || !isPlainObj(result.json)) {
+        // 登录凭据失效/被拒是终态，继续每 5 秒空转只会刷同一个错误。
+        if (result.status === 401 || result.status === 403) {
+            stopConnectPolling();
+            hideConnectLink();
+            state.connectFallback = false;
+            setConnectError(describeError(result, '连接状态查询失败'), 'connect');
+            setConnectNote(`连接状态不可用：${state.connectError}`);
+            return;
+        }
         // 传输层失败保留轮询：下一次 5 秒自然重试。
         setConnectNote(`连接状态暂不可用：${describeError(result, '连接状态查询失败')}`);
         return;
@@ -1798,10 +1835,12 @@ async function doLogout() {
     // G7：退出期间不再周期刷新（请求完成后的 renderStatus 会按新状态重建）。
     stopStatusRefresh();
     state.connectPending = true;
+    state.logoutPending = true;
     clearConnectError();
     renderStatus();
     const result = await request('/logout', { method: 'POST', body: '{}' });
     state.connectPending = false;
+    state.logoutPending = false;
     state.connectStatus = null;
     if (!result.ok) {
         const error = errorFrom(result, '退出登录请求失败');

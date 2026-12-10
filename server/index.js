@@ -88,6 +88,7 @@ async function init(router) {
         clearBinding: bindingAdapter.clearBinding,
         refreshKey: bindingAdapter.refreshKey,
         writeCustomSourceKey: bindingAdapter.writeCustomSourceKey,
+        readCustomUrl: bindingAdapter.readCustomUrl,
         clearCustomSourceKey: bindingAdapter.clearCustomSourceKey,
         hasCustomSourceEntries: bindingAdapter.hasCustomSourceEntries,
         retryCustomSync: bindingAdapter.retryCustomSync,

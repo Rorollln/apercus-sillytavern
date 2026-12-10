@@ -30,6 +30,7 @@
 // 写失败不置已授权。任何凭据值不进日志。
 
 const path = require('node:path');
+const fs = require('node:fs/promises');
 const { pathToFileURL } = require('node:url');
 
 const {
@@ -46,6 +47,8 @@ const {
 
 const SECRET_LABEL = 'apercus gateway binding';
 const CUSTOM_SOURCE_LABEL = 'apercus gateway binding (custom source)';
+// Custom 源应指向的数据面基址（与 UI 写入的 custom_url 同值）。
+const GATEWAY_CUSTOM_URL = 'https://api.apercus.ai/v1';
 
 // 默认加载器：动态 import ST 的 secrets 模块并取导出的 SecretManager 构造器；
 // 未导出或形态不符返回 null。异常由调用方统一捕获（fail-closed）。
@@ -617,6 +620,24 @@ function createSecretBindingAdapter(options) {
         }
     }
 
+    // 安全前置读：用户当前 ST settings 里的 custom_url（只读、不缓存）。
+    // ST 的 Custom provider 按请求体里的 custom_url 带 api_key_custom 出站，
+    // 所以插件在把网关 key 物化进 api_key_custom 之前要知道它会被发往哪里。
+    // 返回：
+    //   - 字符串（含空串）：settings.json 可读，custom_url 缺失时为空串；
+    //   - null：文件缺失/损坏/读失败——调用方按“无法判定”处理，不据此拒绝。
+    async function readCustomUrl(directories) {
+        if (!validDirectories(directories)) return null;
+        try {
+            const raw = await fs.readFile(path.join(directories.root, 'settings.json'), 'utf8');
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== 'object') return null;
+            return typeof parsed.custom_url === 'string' ? parsed.custom_url : '';
+        } catch {
+            return null;
+        }
+    }
+
     // B3 模型接入确认：写 ST Custom 源读取的 api_key_custom，并把该 key 记入
     // 信封 custom_keys——注销/失效清理据此识别插件自有条目。
     //
@@ -850,6 +871,13 @@ function createSecretBindingAdapter(options) {
                 customSyncPending.delete(root);
                 return { pending: false, synced: true };
             }
+            // 安全前置（与 /apply-model 同口径）：Custom URL 已不指向网关时
+            // 不把 key 写回 Custom——它会被发往当前 URL。保留待同步标记，
+            // URL 指回网关后下一次探活再同步。
+            const customTarget = await readCustomUrl(directories);
+            if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_URL) {
+                return { pending: true, synced: false };
+            }
             const id = await manager.writeSecret(
                 CUSTOM_SOURCE_NAMESPACE, record.key, CUSTOM_SOURCE_LABEL,
             );
@@ -874,6 +902,7 @@ function createSecretBindingAdapter(options) {
         writeCustomSourceKey,
         clearCustomSourceKey: clearCustomSourceKeyPublic,
         hasCustomSourceEntries,
+        readCustomUrl,
         retryCustomSync,
         backfillAuthGeneration,
     };
