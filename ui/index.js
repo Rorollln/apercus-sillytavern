@@ -1820,9 +1820,8 @@ async function pollConnectOnceInner(seq) {
         // 形成以网络往返为周期的紧循环，且错误提示同帧被“等待网页授权”覆盖。
         stopConnectPolling();
         state.connectContractFailed = true;
-        // 与其他终态一致：回退链接属于已停止的授权流程，不能继续可点。
-        hideConnectLink();
-        state.connectFallback = false;
+        // 这不是终态：合法的 /status 会清标记并自动恢复轮询。回退链接保留——
+        // 弹窗被拦截的用户在恢复后仍需要它进入授权页。
         const message = `连接状态响应不符合契约（${parsed.reason}）。`;
         setConnectError(message, 'connect');
         setConnectNote(message);
@@ -1841,9 +1840,8 @@ async function pollConnectOnceInner(seq) {
         clearConnectError();
         // I2：approved 成功（服务端已写新信封）→ 旧的同 URL 清理节流窗口作废。
         resetCustomCleanupThrottle();
-        setConnectNote(parsed.value.username
-            ? `已授权：${parsed.value.username}。已授权不等于已连接，模型连接状态以酒馆为准。`
-            : '已授权。已授权不等于已连接，模型连接状态以酒馆为准。');
+        // 身份以 /status 的结论为准；await 前不写可能属于旧账号的 username。
+        setConnectNote('已授权，正在确认账号…');
         await refreshStatus(settledSeq);
         if (state.connectPollSeq !== settledSeq) return;
         // /status 失败或给出非授权状态时，以 renderStatus 的结论为准：不能凭

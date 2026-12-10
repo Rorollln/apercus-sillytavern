@@ -2478,6 +2478,30 @@ test('an authorized poll does not overwrite the /status identity with a stale us
     assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false,
         '不得写出 poll 响应里的旧身份');
     assert.ok(mod.els.loginNote.textContent.includes('已授权：bob'));
+    assert.equal(mod.els.logoutButton.hidden, false, '/status 已授权时退出按钮应可见');
+
+    mod.stopConnectPolling();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
+test('an authorized status without a username still renders the generic note', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    mod.stopConnectPolling();
+    // /status 合法但 username 可选缺失：不得抛，也不得写 poll 里的 alice。
+    queryFixtures.status = statusPayload();
+    delete queryFixtures.status.username;
+    connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false);
+    assert.ok(mod.els.loginNote.textContent.includes('已授权'));
+    assert.equal(mod.els.logoutButton.hidden, false);
 
     mod.stopConnectPolling();
     queryFixtures.status = statusPayload();
