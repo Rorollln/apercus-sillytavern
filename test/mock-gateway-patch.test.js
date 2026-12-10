@@ -64,6 +64,10 @@ test('patch-test-instance: localhost is canonicalized and restore returns real h
         assert.match(uiLogic, /export const GATEWAY_DATA_HOST = '127\.0\.0\.1';/);
         const secretsBinding = fs.readFileSync(path.join(install.serverDir, 'secrets-binding.js'), 'utf8');
         assert.match(secretsBinding, /const GATEWAY_CUSTOM_URL = 'http:\/\/127\.0\.0\.1:9100\/v1';/);
+        // core 的 DATA_ORIGIN 决定派生 GATEWAY_CUSTOM_BASE_URL；漏改端口会让
+        // apply-model 闸与 UI 写入的 mock URL 不一致。
+        const patchedCore = fs.readFileSync(path.join(install.serverDir, 'core.js'), 'utf8');
+        assert.match(patchedCore, /const DATA_ORIGIN = 'http:\/\/127\.0\.0\.1:9100';/);
 
         const restored = run(['--restore', ...argsFor(install)]);
         assert.equal(restored.status, 0, restored.stderr);

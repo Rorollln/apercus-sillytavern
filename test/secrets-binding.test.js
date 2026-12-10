@@ -1087,7 +1087,9 @@ test('a legacy binding gets one generation and the value survives a restart', as
 });
 
 test('backfill keeps the generation a later rebind wrote (sequential ordering)', async () => {
-    // 回填在两个标签并发首次请求时最容易铸重复：锁内重读必须看到对方已写入的值。
+    // 本用例只钉顺序重读（先回填、再重绑、再迟到回填）。真正的并发铸代保护
+    // 来自 core 的 root lock（见 test/summary-face.test.js 的 gate 用例）：
+    // 适配器自身不持锁，直接并发调两次会按设计各铸一个。
     const store = { apercus_gateway: envelope('agw_key_1', 'alice', 'cred') };
     const { Manager } = makeManager(store);
     const adapter = makeAdapter(Manager);

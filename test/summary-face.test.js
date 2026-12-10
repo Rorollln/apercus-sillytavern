@@ -358,6 +358,9 @@ test('a legacy binding is backfilled once even under concurrent first requests',
     let maxActive = 0;
     let releaseBackfill = null;
     const backfillGate = new Promise((resolve) => { releaseBackfill = resolve; });
+    let fetchEntered = 0;
+    let releaseFetch = null;
+    const fetchGate = new Promise((resolve) => { releaseFetch = resolve; });
     const core = createCore({
         readBinding: async () => ({ ...state }),
         // 适配器语义：锁内重读仍缺才铸；写入后状态可见。用 gate 把第一次回填
@@ -375,10 +378,20 @@ test('a legacy binding is backfilled once even under concurrent first requests',
                 active -= 1;
             }
         },
-        fetchImpl: async () => jsonResponse(validSummary()),
+        fetchImpl: async () => {
+            fetchEntered += 1;
+            await fetchGate;
+            return jsonResponse(validSummary());
+        },
     });
     const first = call(core.handlers.accountSummary, summaryReq());
     const second = call(core.handlers.accountSummary, summaryReq());
+    // 两个请求都到网关取数点后再放行：不依赖「fetch 是同步微任务」这一巧合，
+    // 真实 I/O 延迟下两条请求也确定会在锁/回填点相撞。
+    for (let index = 0; index < 20 && fetchEntered < 2; index += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    releaseFetch();
     for (let index = 0; index < 20 && active === 0; index += 1) {
         await new Promise((resolve) => setImmediate(resolve));
     }
