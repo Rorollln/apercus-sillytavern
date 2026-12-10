@@ -2100,6 +2100,113 @@ test('session TTL expiry during an approved write does not invalidate the writte
     assert.deepEqual(h.gateway.calls.logout, [], '写入窗口内的过期清理不得撤销凭据');
 });
 
+test('session TTL expiry during a failed approved write revokes the pending credential', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    const h = buildCore({ gateway, writeGate, failWrites: 1 });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    // 写入窗口内 TTL 到期；随后写库失败。这条凭据再也没有重试机会，
+    // 必须在写流程落定时撤销，不能随过期会话一起留成孤儿。
+    h.tick(16 * 60 * 1000);
+    await call(h.core.handlers.status, plainStatusReq());
+    releaseWrite();
+    const polled = await pollPromise;
+    assert.equal(polled.statusCode, 200);
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
+        '过期后才失败的 approved 凭据必须撤销');
+    assert.equal(h.store.records.has('/u/alice'), false);
+});
+
+test('a concurrent connect status during an approved write retry answers pending without polling', async () => {
+    // 第一次写立即放过（用于产生一次写失败），第二次写挂起，制造写入窗口。
+    let gateCalls = 0;
+    let releaseRetry = null;
+    const writeGate = {
+        then(onFulfilled, onRejected) {
+            gateCalls += 1;
+            if (gateCalls === 1) {
+                return Promise.resolve().then(onFulfilled, onRejected);
+            }
+            return new Promise((resolve) => { releaseRetry = resolve; })
+                .then(onFulfilled, onRejected);
+        },
+    };
+    const gateway = makeGateway({
+        poll: async () => ({
+            status: 'approved',
+            connect: {
+                loginCredential: LOGIN_CREDENTIAL,
+                key: BINDING_KEY,
+                username: 'alice',
+            },
+        }),
+    });
+    const h = buildCore({ gateway, failWrites: 1, writeGate });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const first = await call(h.core.handlers.connectStatus, statusReq());
+    assert.equal(first.statusCode, 200);
+    assert.equal(first.json().status, 'pending', '首次写失败应回答 pending/write_retry');
+    const pollsBefore = h.gateway.calls.poll.length;
+
+    // 两条并发 status：第一条进入写重试并在 gate 上挂起，第二条必须直接回答
+    // pending——不能因为 writeInFlight 跳过 approved 分支落进 poll；polling_secret
+    // 已被消费，那样会拿到 404 并删掉仍在重试的会话。
+    const retryA = call(h.core.handlers.connectStatus, statusReq());
+    await waitFor(() => typeof releaseRetry === 'function', '第一条 status 进入写重试');
+    let retryBResult = null;
+    const retryB = call(h.core.handlers.connectStatus, statusReq())
+        .then((result) => { retryBResult = result; return result; });
+    await waitFor(() => retryBResult !== null, '第二条 status 返回');
+    assert.equal(gateCalls, 2, '第二条 status 不应进入写重试');
+    releaseRetry();
+    const [a, b] = await Promise.all([retryA, retryB]);
+    assert.equal(a.statusCode, 200);
+    assert.equal(b.statusCode, 200);
+    assert.equal(b.json().status, 'pending');
+    assert.equal(b.json().write_retry.attempt, 1,
+        '并发 status 必须走 approved 写重试分支，而不是退回缓存态 pending');
+    assert.equal(h.gateway.calls.poll.length, pollsBefore,
+        '写重试期间的并发 status 不得再 poll');
+    assert.deepEqual(h.gateway.calls.logout, [], '写成功不得撤销凭据');
+});
+
+test('logout: a synchronously throwing revoker still clears locally without 500', async () => {
+    const gateway = makeGateway();
+    // 注入的 revoker 可能不是 async，同步抛错不能穿透 Promise.allSettled 的
+    // 建链阶段——否则整个 logoutHandler 500，本地清理被跳过。
+    gateway.client.logout = () => { throw new Error('sync logout failure'); };
+    const h = buildCore({ gateway });
+    h.store.records.set('/u/alice', {
+        loginCredential: LOGIN_CREDENTIAL,
+        key: BINDING_KEY,
+        username: 'alice',
+    });
+    const result = await call(h.core.handlers.logout, logoutReq());
+    assert.equal(result.statusCode, 200);
+    assert.deepEqual(result.json(), {
+        status: 'logged_out',
+        remote_revoked: false,
+        local_cleared: true,
+        custom_cleared: true,
+    });
+    assert.equal(h.store.records.has('/u/alice'), false);
+});
+
 // ===== H12：logout 401 语义 =====
 
 test('H12: a gateway 401 on logout counts as already revoked (no "remote still valid" warning)', async () => {

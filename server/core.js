@@ -1011,9 +1011,14 @@ function createCore(deps) {
         if (!session) return null;
         if (now() >= session.expiresAtMs) {
             // 过期会话里已取到但未落盘的 approved 凭据同样撤销，别留孤儿。
-            // 正在写库的会话不在这里动：写流程持有 approved 局部快照，成功后
-            // 凭据已落库有效；失败路径由重试/耗尽分支收口。
-            if (!session.writeInFlight && session.approved) {
+            // 正在写库的会话不能在这里撤销（可能已写入）也不能删：写流程还在
+            // 用这个 session，删掉会断掉失败时的重试/撤销收口。打标记，等
+            // writeApprovedFor 落定后由它撤销（未写成）或清理（已写成）。
+            if (session.writeInFlight) {
+                session.expiredPendingRevoke = true;
+                return null;
+            }
+            if (session.approved) {
                 revokeAbandonedCredential(session.approved.loginCredential);
                 session.approved = null;
             }
@@ -2153,6 +2158,15 @@ function createCore(deps) {
         }
         const stillCurrent = connectSessions.get(root) === session
             && epochFor(root) === session.startEpoch;
+        // TTL 在写窗口内到期：会话被标记但保留。写失败/未写成时撤销凭据（不再
+        // 有重试机会）；无论成败，落定后清掉这个已过期的会话。
+        if (session.expiredPendingRevoke) {
+            if (lockedOutcome !== 'written' && session.approved) {
+                revokeAbandonedCredential(session.approved.loginCredential);
+                session.approved = null;
+            }
+            if (stillCurrent) connectSessions.delete(root);
+        }
         if (lockedOutcome === 'logout_in_flight') {
             // 绑定没失效，只是 logout 抢先。丢弃本次取件、不落库，但绝不挂
             // 失效标记：logout 自己会清，用户也不会被要求重配 Custom。
@@ -2250,7 +2264,9 @@ function createCore(deps) {
             }
 
             // approved 已取到但密钥库写失败：每次 status 重试写入，不重新 poll。
-            if (!session.writeInFlight && session.approved) {
+            // 正在写库时 writeApprovedFor 自己返回 pending——不能在这里跳过重试
+            // 落进 poll：polling_secret 已被消费，并发请求会拿到 404 并把会话删掉。
+            if (session.approved) {
                 const approvedUsername = session.approved.username;
                 const written = await writeApprovedFor(directories, session, handlerEpoch);
                 if (written === 'written') {

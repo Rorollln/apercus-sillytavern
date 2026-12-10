@@ -1314,8 +1314,17 @@ async function refreshStatusInner(seq, connectSeqGuard) {
     }
     state.status = parsed;
     state.statusError = null;
-    // 服务端已给出合法状态：契约外响应造成的停轮询解除，下次 pending 可自动恢复。
-    state.connectContractFailed = false;
+    // 服务端已给出合法状态：契约外响应造成的停轮询解除，下次 pending 可自动
+    // 恢复。同时清掉那次契约错误，并在没有存活连接会话时收回回退链接——
+    // 否则会长期显示致命错误文案或留下一条指向已失效请求的链接。
+    if (state.connectContractFailed) {
+        state.connectContractFailed = false;
+        if (state.connectErrorKind === 'connect') clearConnectError();
+        if (parsed.value.state !== 'pending' && parsed.value.connect_pending !== true) {
+            hideConnectLink();
+            state.connectFallback = false;
+        }
+    }
     if (L.isAuthorized(parsed) && !state.quotaConflictHoldStatus
         && conflictSeq === state.quotaConflictSeq) {
         if (state.quotaBindingConflict) state.summaryError = null;

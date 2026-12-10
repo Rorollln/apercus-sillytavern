@@ -2509,6 +2509,108 @@ test('an authorized status without a username still renders the generic note', a
     await settle();
 });
 
+test('a contract violation followed by a pending status clears the error and keeps the fallback link', async () => {
+    resetAll();
+    const originalOpen = globalThis.window.open;
+    globalThis.window.open = () => null;
+    try {
+        await mod.doConnect();
+        await settle();
+        assert.equal(mod.els.connectLink.hidden, false);
+        assert.equal(mod.state.connectFallback, true);
+        mod.stopConnectPolling();
+
+        queryFixtures.connectStatusValue = { status: 'contract_drift' };
+        queryFixtures.connectStatusMaxCalls = connectStatusCalls + 1;
+        // 下一次 5 秒轮询命中契约外响应。
+        mod.startConnectPolling();
+        await settle();
+        assert.equal(mod.state.connectPolling, false);
+        assert.ok(mod.els.loginNote.textContent.includes('不符合契约'));
+        assert.equal(mod.els.connectLink.hidden, false, '可恢复分支必须保留授权页入口');
+
+        // 合法 /status 仍是 pending：错误清除、轮询恢复、链接保留。
+        queryFixtures.status = { ...statusPayload(), state: 'pending' };
+        delete queryFixtures.status.username;
+        await mod.refreshStatus();
+        await settle();
+        assert.equal(mod.state.connectContractFailed, false);
+        assert.equal(mod.state.connectError, null);
+        assert.equal(mod.state.connectPolling, true);
+        assert.equal(mod.els.connectLink.hidden, false);
+        assert.equal(mod.state.connectFallback, true);
+    } finally {
+        mod.stopConnectPolling();
+        globalThis.window.open = originalOpen;
+        queryFixtures.status = statusPayload();
+        await mod.refreshStatus();
+        await settle();
+    }
+});
+
+test('a contract violation followed by a dead session retires the fallback link', async () => {
+    resetAll();
+    const originalOpen = globalThis.window.open;
+    globalThis.window.open = () => null;
+    try {
+        await mod.doConnect();
+        await settle();
+        assert.equal(mod.els.connectLink.hidden, false);
+        mod.stopConnectPolling();
+
+        queryFixtures.connectStatusValue = { status: 'contract_drift' };
+        queryFixtures.connectStatusMaxCalls = connectStatusCalls + 1;
+        mod.startConnectPolling();
+        await settle();
+        assert.equal(mod.els.connectLink.hidden, false);
+
+        // 合法 /status 但会话已不存在：链接指向死请求，必须收回。
+        queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
+        delete queryFixtures.status.username;
+        await mod.refreshStatus();
+        await settle();
+        assert.equal(mod.state.connectContractFailed, false);
+        assert.equal(mod.els.connectLink.hidden, true);
+        assert.equal(mod.state.connectFallback, false);
+        assert.equal(mod.state.connectPolling, false);
+    } finally {
+        mod.stopConnectPolling();
+        globalThis.window.open = originalOpen;
+        queryFixtures.status = statusPayload();
+        await mod.refreshStatus();
+        await settle();
+    }
+});
+
+test('the authorized reveal stays neutral until /status confirms the identity', async () => {
+    resetAll();
+    queryFixtures.status = { ...statusPayload(), state: 'pending' };
+    delete queryFixtures.status.username;
+    await mod.refreshStatus();
+    await settle();
+    mod.stopConnectPolling();
+
+    const gate = makeDeferred();
+    const noName = statusPayload();
+    delete noName.username;
+    queryFixtures.statusDeferred = [{ promise: gate.promise, value: noName }];
+    connectStatusQueue = [{ status: 'authorized', username: 'alice' }];
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.els.loginNote.textContent, '已授权，正在确认账号…',
+        'await /status 前不得写出 poll 的旧身份');
+
+    gate.resolve();
+    await settle();
+    assert.equal(mod.els.loginNote.textContent.includes('已授权：alice'), false);
+    assert.ok(mod.els.loginNote.textContent.includes('已授权'));
+
+    mod.stopConnectPolling();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
 test('G1: custom_source_write_partial keeps the gateway URL and marks the key state unknown', async () => {
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
