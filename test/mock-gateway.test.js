@@ -127,17 +127,44 @@ test('mock: logout revokes only the current credential; revoke-all revokes all',
     const connect = await startAndApprove(base);
     const firstCredential = Array.from(gateway.state.credentials.values())[0].value;
 
-    // 契约 connect §0.5：缺 Content-Type/缺 {} 体 → 422；插件实际请求形状必须 204。
+    // 契约 connect §0.5：Content-Type application/json（大小写敏感、允许参数）、
+    // 请求体空对象 {}；缺头/错 media type/未知字段 → 422。
     const missingBody = await fetch(`${base}/api/plugin/logout`, {
         method: 'POST',
         headers: { authorization: `Bearer ${firstCredential}` },
     });
     assert.equal(missingBody.status, 422);
-    const logout = await fetch(`${base}/api/plugin/logout`, {
+    const wrongMedia = await fetch(`${base}/api/plugin/logout`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${firstCredential}`,
+            'content-type': 'text/plain',
+        },
+        body: '{}',
+    });
+    assert.equal(wrongMedia.status, 422);
+    const unknownField = await fetch(`${base}/api/plugin/logout`, {
         method: 'POST',
         headers: {
             authorization: `Bearer ${firstCredential}`,
             'content-type': 'application/json',
+        },
+        body: '{"x":1}',
+    });
+    assert.equal(unknownField.status, 422);
+    // 体积错误序：超 16KiB 且没有 Bearer 也必须先报 413（413 先于 401）。
+    const oversized = await fetch(`${base}/api/plugin/logout`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: 'x'.repeat(17 * 1024),
+    });
+    assert.equal(oversized.status, 413);
+    // 参数允许（gin 的 ContentType 去参数后比较）；这是正式登出，撤销凭据。
+    const logout = await fetch(`${base}/api/plugin/logout`, {
+        method: 'POST',
+        headers: {
+            authorization: `Bearer ${firstCredential}`,
+            'content-type': 'application/json; charset=utf-8',
         },
         body: '{}',
     });

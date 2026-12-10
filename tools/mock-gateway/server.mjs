@@ -12,6 +12,8 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_PORT = 9100;
 const HOST = '127.0.0.1';
 const MAX_BODY_BYTES = 64 * 1024;
+// 契约 connect §0.5：logout 请求体上限 16KiB，且体积检查先于凭据校验（413 先于 401）。
+const LOGOUT_MAX_BYTES = 16 * 1024;
 // The plugin accepts a /plan body up to 64KiB, then wraps it with model
 // messages/temperature/max_tokens. The forwarded data-plane body is therefore
 // slightly larger than 64KiB; the mock accepts it.
@@ -317,6 +319,11 @@ function createMockGateway(options = {}) {
         }
 
         // ---- plugin query domain ----
+        if (req.method === 'POST' && pathName === '/api/plugin/logout'
+            && Number(req.headers['content-length'] || 0) > LOGOUT_MAX_BYTES) {
+            // 错误序：413 体积先于 401 凭据；缺 Bearer 也必须先报 413。
+            return error(res, 413, 'payload_too_large', '请求体过大');
+        }
         if (pathName.startsWith('/api/plugin/')) {
             const credential = bearerCredential(req);
             if (!credential) {
@@ -389,11 +396,21 @@ function createMockGateway(options = {}) {
                 return sendJson(res, 200, { usage: [] });
             }
             if (req.method === 'POST' && pathName === '/api/plugin/logout') {
-                // 契约 connect §0.5：Content-Type application/json，请求体空对象 {}；
-                // 未知字段/非空体/缺头一律 422（与真实 bindStrictJSON 同口径）。
-                const isJsonType = String(req.headers['content-type'] || '').split(';')[0]
-                    .trim().toLowerCase() === 'application/json';
-                const body = isJsonType ? await readBody(req).catch(() => null) : null;
+                // 契约 connect §0.5：Content-Type application/json（大小写敏感，允许
+                // 参数如 charset），请求体空对象 {}；未知字段/非空体/缺头一律 422。
+                const mediaType = String(req.headers['content-type'] || '').split(';')[0].trim();
+                if (mediaType !== 'application/json') {
+                    return error(res, 422, 'validation_failed', 'Content-Type 必须为 application/json');
+                }
+                let body = null;
+                try {
+                    body = await readBody(req, LOGOUT_MAX_BYTES);
+                } catch (readError) {
+                    if (readError && readError.message === 'body_too_large') {
+                        return error(res, 413, 'payload_too_large', '请求体过大');
+                    }
+                    return error(res, 422, 'validation_failed', '请求体 JSON 非法');
+                }
                 const parsed = body ? body.json : null;
                 const isEmptyObject = parsed !== null && typeof parsed === 'object'
                     && !Array.isArray(parsed) && Object.keys(parsed).length === 0;

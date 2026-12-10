@@ -263,7 +263,7 @@ test('logout sends {} with JSON content-type; 204 succeeds and 401 counts as alr
     // 真实网关（bindStrictJSON）：Content-Type 非 application/json 或请求体不是
     // 空对象一律 422；本请求必须通过并拿到 204。
     const strictFetch = makeFetch((url, options) => {
-        const isJsonType = String(options.headers?.['content-type'] || '').toLowerCase()
+        const isJsonType = String(options.headers?.['content-type'] || '').split(';')[0].trim()
             === 'application/json';
         let parsed = null;
         try { parsed = JSON.parse(options.body); } catch { parsed = null; }
