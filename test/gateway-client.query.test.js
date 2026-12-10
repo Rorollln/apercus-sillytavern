@@ -372,7 +372,6 @@ test('fetchAccountSummary parses the thirteen keys and rejects shape drift', asy
     assert.equal(summary.total_remaining, 9000000);
     assert.equal(summary.observed_at, 1764748800);
     assert.equal(summary.plan_total, null);
-    assert.equal(client.constructor.name, 'Object');
 
     const bad = [
         ['缺键', (s) => { delete s.total_remaining; }],

@@ -1086,7 +1086,7 @@ test('a legacy binding gets one generation and the value survives a restart', as
     assert.equal(await second.backfillAuthGeneration(DIRS, 'cred'), minted);
 });
 
-test('backfill keeps whichever generation a concurrent rebind already wrote', async () => {
+test('backfill keeps the generation a later rebind wrote (sequential ordering)', async () => {
     // 回填在两个标签并发首次请求时最容易铸重复：锁内重读必须看到对方已写入的值。
     const store = { apercus_gateway: envelope('agw_key_1', 'alice', 'cred') };
     const { Manager } = makeManager(store);

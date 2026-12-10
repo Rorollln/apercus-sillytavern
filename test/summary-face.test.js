@@ -354,25 +354,41 @@ test('a legacy binding is backfilled once even under concurrent first requests',
         loginCredential: 'cred_a', key: 'k', username: 'alice', authGeneration: '',
     };
     let writes = 0;
+    let active = 0;
+    let maxActive = 0;
+    let releaseBackfill = null;
+    const backfillGate = new Promise((resolve) => { releaseBackfill = resolve; });
     const core = createCore({
         readBinding: async () => ({ ...state }),
-        // 适配器语义：锁内重读仍缺才铸；写入后状态可见。
+        // 适配器语义：锁内重读仍缺才铸；写入后状态可见。用 gate 把第一次回填
+        // 挂住：第二个请求若没被 core 的 root lock 挡住，就会并发进入这里。
         backfillAuthGeneration: async () => {
-            if (state.authGeneration !== '') return state.authGeneration;
-            writes += 1;
-            state.authGeneration = GEN_A;
-            return GEN_A;
+            active += 1;
+            maxActive = Math.max(maxActive, active);
+            try {
+                if (state.authGeneration !== '') return state.authGeneration;
+                await backfillGate;
+                writes += 1;
+                state.authGeneration = GEN_A;
+                return GEN_A;
+            } finally {
+                active -= 1;
+            }
         },
         fetchImpl: async () => jsonResponse(validSummary()),
     });
-    const [one, two] = await Promise.all([
-        call(core.handlers.accountSummary, summaryReq()),
-        call(core.handlers.accountSummary, summaryReq()),
-    ]);
+    const first = call(core.handlers.accountSummary, summaryReq());
+    const second = call(core.handlers.accountSummary, summaryReq());
+    for (let index = 0; index < 20 && active === 0; index += 1) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    releaseBackfill();
+    const [one, two] = await Promise.all([first, second]);
     assert.equal(one.statusCode, 200);
     assert.equal(two.statusCode, 200);
     assert.equal(one.json().generation, GEN_A);
     assert.equal(two.json().generation, GEN_A);
+    assert.equal(maxActive, 1, '回填不得并发进入两次');
     assert.equal(writes, 1, '并发首次只应铸一个代际');
 });
 
