@@ -194,6 +194,7 @@ function buildCore(overrides) {
             ? null
             : async (directories, record) => {
                 writeCalls.push({ directories, record });
+                if (options.writeGate) await options.writeGate;
                 if (options.writeThrows) throw new Error('kv write failed');
                 if (failWrites > 0) {
                     failWrites -= 1;
@@ -1133,6 +1134,10 @@ test('H3: /status self-heals a new envelope with an old plugin Custom value (rea
 });
 
 test('apply-model accepts the real ST settings shape (oai_settings.custom_url)', async () => {
+    // 边界：本用例只证明 settings 闸（文件级）。ST 的实际出站目标由请求体
+    // custom_url 决定（apiUrl = body.custom_url），同源脚本/另一标签仍可绕过
+    // 这层；不要把它读成「key 只会发往网关」，根治依赖代理生成或 ST 上游
+    // 不信任请求体 URL（已登记的残余风险）。
     const fs = require('node:fs/promises');
     const os = require('node:os');
     const nodePath = require('node:path');
@@ -1943,9 +1948,44 @@ test('H11: logout during another tab\'s approved poll discards the approval (no 
     assert.equal(logout.statusCode, 200);
     assert.deepEqual(polled.json(), { status: 'invalid' });
     assert.equal(h.writeCalls.length, 0, 'stale approved result is never written');
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
+        '被丢弃的 approved 凭据必须撤销');
     const status = await call(h.core.handlers.status, plainStatusReq());
     assert.equal(status.json().state, 'not_connected');
     assert.equal(Object.hasOwn(status.json(), 'username'), false);
+});
+
+test('logout revokes an approved credential received but not yet written', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    const h = buildCore({ gateway, writeGate });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    // approved 已取到、writeApprovedFor 卡在锁内写库（writeGate 未释放）。
+    const logoutPromise = call(h.core.handlers.logout, logoutReq());
+    await flush();
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
+        '未落盘的 approved 凭据也要撤销');
+    releaseWrite();
+    const logout = await logoutPromise;
+    const polled = await pollPromise;
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().remote_revoked, true);
+    assert.deepEqual(polled.json(), { status: 'invalid' });
+    assert.equal(h.store.records.has('/u/alice'), false, '退出后不得留下绑定');
 });
 
 // ===== H12：logout 401 语义 =====

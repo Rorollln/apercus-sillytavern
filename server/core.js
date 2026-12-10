@@ -2048,6 +2048,23 @@ function createCore(deps) {
     // refreshKey/applyModel 在写前复核时被丢弃（读取者不能把旧 key 落到新登录）。
     // F5：每 root 的写失败累计到 APPROVED_WRITE_MAX_ATTEMPTS 次即清会话并标记
     // 连接失效；前 3 次保持 approved 取件，后续 /connect/status 重试写库。
+    //
+    // 撤销一条「已取到但不会落盘」的 approved 登录凭据。fire-and-forget：
+    // 失败不影响丢弃流程（门户 revoke-all 兜底），网关对已撤销凭据回 401 按
+    // 已退出处理，重复撤销幂等。缺这条撤销时，用户以为已退出，网关侧仍有一条
+    // 可经 /me/key 取 key 的有效凭据（最短也要等到 TTL 或下一次批准才失效）。
+    function revokeAbandonedCredential(loginCredential) {
+        if (typeof loginCredential !== 'string' || loginCredential.length === 0) return;
+        try {
+            const pending = gatewayClient.logout(loginCredential);
+            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+        } catch {
+            // 撤销失败不影响丢弃流程。
+        }
+    }
+
+    // B3 模型接入确认前的信封写入（approved 恰一次交付）。写入失败保留 approved
+    // 取件、下一次 /connect/status 重试；前 3 次保持 approved 取件，后续 /connect/status 重试写库。
     async function writeApprovedFor(directories, session, expectedEpoch) {
         if (session.writeInFlight || !session.approved) return 'pending';
         const root = directories.root;
@@ -2057,7 +2074,11 @@ function createCore(deps) {
         if (!mapCurrent
             || epochFor(root) !== session.startEpoch
             || epochFor(root) !== expectedEpoch) {
+            // approved 已取到但不会落盘（会话已被 logout/新会话摘除）：撤销这条
+            // 刚签发的登录凭据，别留下一个用户以为已退出的远端凭据。
+            const abandoned = session.approved;
             session.approved = null;
+            if (abandoned) revokeAbandonedCredential(abandoned.loginCredential);
             if (mapCurrent) {
                 connectSessions.delete(root);
                 if (epochFor(root) !== session.startEpoch) {
@@ -2119,7 +2140,10 @@ function createCore(deps) {
         if (lockedOutcome === 'logout_in_flight') {
             // 绑定没失效，只是 logout 抢先。丢弃本次取件、不落库，但绝不挂
             // 失效标记：logout 自己会清，用户也不会被要求重配 Custom。
+            // 锁内已在 isLogoutInFlight 检查后、写库之前返回，本条凭据确定未落盘。
+            const abandoned = session.approved;
             session.approved = null;
+            if (abandoned) revokeAbandonedCredential(abandoned.loginCredential);
             if (stillCurrent) connectSessions.delete(root);
             return 'epoch_changed';
         }
@@ -2279,12 +2303,20 @@ function createCore(deps) {
                 session.pollInFlight = false;
             }
             // 会话可能已被二次 /connect 覆盖或 logout/TTL 清理：迟到结果不落盘。
+            // approved 响应意味着网关已签发 login_credential，丢弃时必须撤销，
+            // 否则用户以为已退出、网关侧仍留一条可用凭据。
             if (connectSessions.get(root) !== session) {
+                if (polled.status === 'approved' && polled.connect) {
+                    revokeAbandonedCredential(polled.connect.loginCredential);
+                }
                 sendJson(res, 200, { status: 'invalid' });
                 return;
             }
             // S3：poll 期间 logout / 登录失效可能发生；世代变了则丢弃 approved。
             if (epochFor(root) !== handlerEpoch) {
+                if (polled.status === 'approved' && polled.connect) {
+                    revokeAbandonedCredential(polled.connect.loginCredential);
+                }
                 sendJson(res, 200, { status: 'invalid' });
                 return;
             }
@@ -2493,6 +2525,15 @@ function createCore(deps) {
             bumpEpoch(root);
             // H11：同步摘除该 root 的连接会话与在途 start；任何正在 poll 的
             // approved 结果都会因会话身份/世代不符被丢弃（不落库、不报授权）。
+            // 摘除前捕获已取到但尚未落盘的 approved 凭据：poll 与 logout 竞争时
+            // writeApprovedFor 会丢弃取件，若不在这里撤销，用户以为已退出，网关
+            // 侧仍有一条可经 /me/key 取 key 的有效凭据。
+            const pendingSession = connectSessions.get(root) || null;
+            const abandonedApproved = pendingSession && pendingSession.approved
+                && typeof pendingSession.approved.loginCredential === 'string'
+                && pendingSession.approved.loginCredential.length > 0
+                ? pendingSession.approved.loginCredential
+                : null;
             connectSessions.delete(root);
             connectStarting.delete(root);
             // 待复核的延迟失效同样作废：logout 已经把这条绑定的语义彻底改掉，
@@ -2510,13 +2551,21 @@ function createCore(deps) {
             const priorLoginInvalid = priorMarker !== null
                 && priorMarker.reason === LOGIN_INVALID_REASON;
             const record = await readBindingRecordFor(directories);
-            let remoteRevoked = false;
-            if (record && record.loginCredential) {
+            // 撤销信封里的凭据 + logout 前刚取到但未落盘的 approved 凭据（去重）。
+            // 全部撤销成功才报 remote_revoked:true；任何一条失败如实报 false，
+            // 让 UI 保留「远端可能仍有效」的提示。
+            const credentials = [];
+            if (record && record.loginCredential) credentials.push(record.loginCredential);
+            if (abandonedApproved && abandonedApproved !== (record && record.loginCredential)) {
+                credentials.push(abandonedApproved);
+            }
+            let remoteRevoked = credentials.length > 0;
+            for (const credential of credentials) {
                 try {
-                    await gatewayClient.logout(record.loginCredential);
-                    remoteRevoked = true;
+                    await gatewayClient.logout(credential);
                 } catch {
-                    // 远端失败不阻止本地清理（门户 revoke-all 可兜底）。
+                    // 单条失败不阻止本地清理（门户 revoke-all 可兜底）。
+                    remoteRevoked = false;
                 }
             }
             let cleared = { envelope: false, custom: false };
