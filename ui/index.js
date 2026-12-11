@@ -1287,10 +1287,11 @@ async function refreshStatusInner(seq, connectSeqGuard) {
     const result = await request('/status');
     if (seq !== statusRequestSeq) return;
     // 调用方属于某个连接会话时，会话已切换说明这次响应描述的是旧会话。
-    // 不应用它（否则旧 authorized 会把新会话的等待授权提示和按钮状态改回去），
-    // 只按现有状态重画，冲掉入口的「正在读取…」。
+    // 不应用它（否则旧 authorized 会把新会话的等待授权提示和按钮状态改回去）。
+    // 只恢复状态行、冲掉入口的「正在读取…」，不整页重绘：缓存状态里的
+    // connect_pending 可能在 logout 已停轮询之后重新拉起轮询（旧响应晚到）。
     if (connectSeqGuard !== undefined && connectSeqGuard !== state.connectPollSeq) {
-        renderStatus();
+        renderStatusLine();
         return;
     }
     if (!result.ok) {
@@ -1366,6 +1367,25 @@ function statusStateLabel(value) {
         default:
             return '未连接';
     }
+}
+
+// 只重绘状态行：refreshStatus 入口会先写「正在读取插件状态…」，guard 失配时
+// 这次响应描述的是旧会话，不能整页重绘——缓存状态里的 connect_pending 可能
+// 重新拉起轮询/状态定时器。但读取文案也不能留在界面上。
+function renderStatusLine() {
+    if (!els || !els.statusLine) return;
+    if (state.statusError || !state.status) {
+        els.statusLine.textContent = `插件状态不可用：${state.statusError || '未知错误'}`;
+        return;
+    }
+    // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
+    // 酒馆侧连接。服务端固定 unknown，UI 在 ctx.onlineStatus 可用时读取 ST
+    // 自身三态（connected/disconnected/unknown）；不可用则不显示“已连接”。
+    const liveState = L.stConnectionState(ctx && typeof ctx.onlineStatus === 'string'
+        ? ctx.onlineStatus
+        : null);
+    const stText = liveState === 'connected' ? '已连接' : liveState === 'disconnected' ? '未连接' : '未知';
+    els.statusLine.textContent = `${statusStateLabel(state.status.value)} · 酒馆连接：${stText}`;
 }
 
 function renderStatus() {
@@ -1467,14 +1487,7 @@ function renderStatus() {
     // 注意：这里不解除绑定冲突。renderStatus 也会被酒馆 onlineStatus 事件用
     // 缓存的 status 直接调用，那种重绘不代表服务端重新确认过绑定。解除只发生
     // 在「冲突之后发起的 /status 响应」或摘要面成功取回时。
-    // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
-    // 酒馆侧连接。服务端固定 unknown，UI 在 ctx.onlineStatus 可用时读取 ST
-    // 自身三态（connected/disconnected/unknown）；不可用则不显示“已连接”。
-    const liveState = L.stConnectionState(ctx && typeof ctx.onlineStatus === 'string'
-        ? ctx.onlineStatus
-        : null);
-    const stText = liveState === 'connected' ? '已连接' : liveState === 'disconnected' ? '未连接' : '未知';
-    els.statusLine.textContent = `${statusStateLabel(value)} · 酒馆连接：${stText}`;
+    renderStatusLine();
     let usable = false;
     for (const face of STATUS_KEYS) {
         const on = value.connected === true && value.protocols[face] === true;
@@ -1819,6 +1832,10 @@ async function pollConnectOnceInner(seq) {
             stopConnectPolling();
             hideConnectLink();
             state.connectFallback = false;
+            // 终态闩锁：缓存的 /status 可能仍是 pending，ST 的 onlineStatus
+            // 事件会调 renderStatus 并按缓存再拉起一次轮询；置闩锁阻止空转。
+            // 之后的合法 /status 会按 connectErrorSeq 新鲜度清闩锁并恢复。
+            state.connectContractFailed = true;
             setConnectError(describeError(result, '连接状态查询失败'), 'connect');
             setConnectNote(`连接状态不可用：${state.connectError}`);
             return;

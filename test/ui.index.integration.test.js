@@ -301,6 +301,9 @@ async function fetchImpl(url, options) {
                 return jsonResponse(200, deferred.value || { status: 'pending' });
             }
         }
+        if (queryFixtures.connectStatusStatus) {
+            return jsonError(queryFixtures.connectStatusStatus, 'unknown_connector_state', 'unauthorized');
+        }
         const next = connectStatusQueue.shift();
         if (next) return jsonResponse(200, next);
         return jsonResponse(200, queryFixtures.connectStatusValue || { status: 'pending' });
@@ -542,6 +545,7 @@ function resetAll() {
     delete queryFixtures.saveGate;
     delete queryFixtures.balanceDeferred;
     delete queryFixtures.statusDeferred;
+    delete queryFixtures.connectStatusStatus;
     mod.state.keys = null;
     mod.state.keysError = null;
     mod.state.models = null;
@@ -2588,6 +2592,47 @@ test('a /status started before a contract violation cannot clear it when it land
         await mod.refreshStatus();
         await settle();
     }
+});
+
+test('a terminal connect-status 401 latches polling off against cached-pending rerenders', async () => {
+    resetAll();
+    mod.state.status = {
+        ok: true,
+        value: { ...statusPayload(), state: 'pending', connect_pending: true },
+    };
+    delete mod.state.status.value.username;
+    queryFixtures.connectStatusStatus = 401;
+    mod.startConnectPolling();
+    await settle();
+    assert.equal(mod.state.connectPolling, false);
+    assert.equal(mod.state.connectContractFailed, true,
+        '401 终态必须置闩锁，否则缓存 pending 会反复拉起轮询');
+
+    // 模拟 ST ONLINE_STATUS_CHANGED：renderStatus 用的是缓存 pending。
+    const callsBefore = connectStatusCalls;
+    mod.renderStatus();
+    await settle();
+    assert.equal(mod.state.connectPolling, false, '重绘不得重新拉起轮询');
+    assert.equal(connectStatusCalls, callsBefore);
+});
+
+test('a stale connect-session /status only restores the status line without restarting polling', async () => {
+    resetAll();
+    mod.stopConnectPolling();
+    const staleGuard = mod.state.connectPollSeq - 1;
+    // 缓存状态仍是 pending：整页重绘会按它自动拉起轮询。
+    mod.state.status = {
+        ok: true,
+        value: { ...statusPayload(), state: 'pending', connect_pending: true },
+    };
+    delete mod.state.status.value.username;
+
+    await mod.refreshStatus(staleGuard);
+    await settle();
+    assert.equal(mod.state.connectPolling, false, '旧会话响应不得重启轮询');
+    assert.ok(mod.els.statusLine.textContent.includes('等待网页授权'),
+        '必须冲掉入口的「正在读取插件状态…」');
+    assert.equal(mod.els.statusLine.textContent.includes('正在读取插件状态'), false);
 });
 
 test('logout resets the contract-failure latch so a later legal status can resume polling', async () => {

@@ -200,6 +200,14 @@ function buildCore(overrides) {
                     failWrites -= 1;
                     return false;
                 }
+                if (options.conflictWrite) {
+                    store.records.set(directories.root, {
+                        loginCredential: 'conflict-credential',
+                        key: record.key,
+                        username: 'conflict-user',
+                    });
+                    return true;
+                }
                 store.records.set(directories.root, {
                     loginCredential: record.loginCredential,
                     key: record.key,
@@ -2133,6 +2141,79 @@ test('session TTL expiry during a failed approved write revokes the pending cred
     assert.equal(polled.json().status, 'invalid');
 });
 
+test('a logout landing during the failed-write record read cannot be answered authorized', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    let releaseLogout = null;
+    let logoutCalls = 0;
+    gateway.client.logout = (credential) => {
+        gateway.calls.logout.push(credential);
+        logoutCalls += 1;
+        if (logoutCalls === 1) return Promise.resolve({ status: 'logged_out' });
+        // 第二次是 logoutHandler：挂在远端撤销阶段，logout 在飞、信封尚未清，
+        // 正是读盘窗口的判据。
+        return new Promise((resolve) => { releaseLogout = () => resolve({ status: 'logged_out' }); });
+    };
+    const store = makeSecretStore();
+    store.records.set('/u/alice', {
+        loginCredential: 'cred_old',
+        key: 'old-key',
+        username: 'alice',
+    });
+    let readStarted = false;
+    let releaseRead = null;
+    const h = buildCore({
+        gateway,
+        store,
+        writeGate,
+        failWrites: 1,
+        // 只挂起 answerFromStoredBinding 的那次读：其他后台结算读照常完成，
+        // 否则会抢先把 gate 消耗掉，测到的就不是目标窗口。
+        readBinding: (directories) => {
+            const stack = new Error().stack || '';
+            if (stack.includes('answerFromStoredBinding')) {
+                readStarted = true;
+                return new Promise((resolve) => {
+                    releaseRead = () => resolve(store.readBinding(directories));
+                });
+            }
+            return store.readBinding(directories);
+        },
+    });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    h.tick(16 * 60 * 1000);
+    await call(h.core.handlers.status, plainStatusReq());
+    releaseWrite();
+    await waitFor(() => readStarted, '失败写落定后的读盘开始');
+
+    console.log('TEST before call logout');
+    const logoutPromise = call(h.core.handlers.logout, logoutReq());
+    console.log('TEST after call logout');
+    await waitFor(() => typeof releaseLogout === 'function', 'logout 进入远端撤销');
+    console.log('TEST before releaseRead');
+    releaseRead();
+    const polled = await pollPromise;
+    // 读盘期间 logout 已开始：旧绑定正在被撤销，不能报 authorized。
+    assert.deepEqual(polled.json(), { status: 'invalid' });
+    releaseLogout();
+    const loggedOut = await logoutPromise;
+    assert.equal(loggedOut.statusCode, 200);
+});
+
 test('failed write with an expired session answers from the old binding when nothing is in flight', async () => {
     let releaseWrite = null;
     const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
@@ -2166,6 +2247,28 @@ test('failed write with an expired session answers from the old binding when not
     assert.deepEqual(polled.json(), { status: 'authorized', username: 'alice' });
     assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
         '未被接受的取件凭据必须撤销');
+});
+
+test('a conflicting approved write revokes the discarded credential', async () => {
+    const gateway = makeGateway({
+        poll: async () => ({
+            status: 'approved',
+            connect: {
+                loginCredential: LOGIN_CREDENTIAL,
+                key: BINDING_KEY,
+                username: 'alice',
+            },
+        }),
+    });
+    // 写库报成功但回读不是本次取件：conflict 丢弃 approved 前必须撤销，
+    // 否则远端留下一条用户以为没写成的凭据。
+    const h = buildCore({ gateway, conflictWrite: true });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const polled = await call(h.core.handlers.connectStatus, statusReq());
+    assert.equal(polled.statusCode, 200);
+    assert.deepEqual(polled.json(), { status: 'invalid' });
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL]);
 });
 
 test('a concurrent connect status during an approved write retry answers pending without polling', async () => {

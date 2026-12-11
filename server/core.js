@@ -2179,7 +2179,14 @@ function createCore(deps) {
         }
         if (lockedOutcome === 'epoch_changed' || lockedOutcome === 'conflict'
             || epochFor(root) !== expectedEpoch) {
+            const abandoned = session.approved;
             session.approved = null;
+            // conflict：写库报成功但回读不是本次取件，凭据可能已到达远端而
+            // 本地没有可用记录；必须撤销。epoch_changed 的替换方（logout/
+            // 失效清理/新会话）已各自撤销，这里不重复。
+            if (lockedOutcome === 'conflict' && abandoned) {
+                revokeAbandonedCredential(abandoned.loginCredential);
+            }
             if (stillCurrent) {
                 connectSessions.delete(root);
                 // 写前/写后世代变化或落库内容不一致：残留记录不得在 /status
@@ -2212,6 +2219,22 @@ function createCore(deps) {
             return 'failed_exhausted';
         }
         return 'failed';
+    }
+
+    // /connect/status 的会话已不存在时按存储态回答。所有「回存储态」的分支
+    // 必须共用同一判据：在途失效/结算/清理与 logout 可能在读盘期间刚开始，
+    // 只查 connectInvalid 会把正在被撤销的旧绑定报成 authorized。
+    async function answerFromStoredBinding(res, directories, root) {
+        const record = await readBindingRecordFor(directories);
+        const connectInvalidNow = connectInvalidFor(root);
+        const invalidPending = deferredInvalidation.has(root)
+            || deferredSettling.has(root)
+            || invalidationClearing.has(root)
+            || isLogoutInFlight(root)
+            || (connectInvalidNow !== null && connectInvalidNow.reason === LOGIN_INVALID_REASON);
+        sendJson(res, 200, record && connectInvalidNow === null && !invalidPending
+            ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
+            : { status: 'invalid' });
     }
 
     // ===== GET /connect/status（B1 v3 连接状态轮询）=====
@@ -2302,10 +2325,7 @@ function createCore(deps) {
                 if (connectSessions.get(root) !== session) {
                     // 会话被 logout / 新连接覆盖：按当前存储态回答；失效标记
                     // 优先，残留信封不得回 authorized。
-                    const record = await readBindingRecordFor(directories);
-                    sendJson(res, 200, record && connectInvalidFor(root) === null
-                        ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
-                        : { status: 'invalid' });
+                    await answerFromStoredBinding(res, directories, root);
                     return;
                 }
                 sendJson(res, 200, {
@@ -2399,20 +2419,7 @@ function createCore(deps) {
                 // 这条取件不会再重试（可能已被撤销）：不能答 pending 让 UI
                 // 再等一个周期，按当前存储态如实回答。
                 if (connectSessions.get(root) !== session) {
-                    const record = await readBindingRecordFor(directories);
-                    // 与无会话分支同源：读盘期间可能刚开始 logout/失效清理，
-                    // 只查 connectInvalid 会把「信封尚在、凭据正在被撤销」的
-                    // 旧绑定报成 authorized。在途集合与 logout 标记都要看。
-                    const connectInvalidNow = connectInvalidFor(root);
-                    const invalidPending = deferredInvalidation.has(root)
-                        || deferredSettling.has(root)
-                        || invalidationClearing.has(root)
-                        || isLogoutInFlight(root)
-                        || (connectInvalidNow !== null
-                            && connectInvalidNow.reason === LOGIN_INVALID_REASON);
-                    sendJson(res, 200, record && connectInvalidNow === null && !invalidPending
-                        ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
-                        : { status: 'invalid' });
+                    await answerFromStoredBinding(res, directories, root);
                     return;
                 }
                 sendJson(res, 200, {
