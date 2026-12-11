@@ -2200,11 +2200,8 @@ test('a logout landing during the failed-write record read cannot be answered au
     releaseWrite();
     await waitFor(() => readStarted, '失败写落定后的读盘开始');
 
-    console.log('TEST before call logout');
     const logoutPromise = call(h.core.handlers.logout, logoutReq());
-    console.log('TEST after call logout');
     await waitFor(() => typeof releaseLogout === 'function', 'logout 进入远端撤销');
-    console.log('TEST before releaseRead');
     releaseRead();
     const polled = await pollPromise;
     // 读盘期间 logout 已开始：旧绑定正在被撤销，不能报 authorized。

@@ -2221,9 +2221,10 @@ function createCore(deps) {
         return 'failed';
     }
 
-    // /connect/status 的会话已不存在时按存储态回答。所有「回存储态」的分支
-    // 必须共用同一判据：在途失效/结算/清理与 logout 可能在读盘期间刚开始，
-    // 只查 connectInvalid 会把正在被撤销的旧绑定报成 authorized。
+    // /connect/status 写失败且会话已不存在时按存储态回答。两个失败分支必须
+    // 共用同一判据：在途失效/结算/清理与 logout 可能在读盘期间刚开始，只查
+    // connectInvalid 会把正在被撤销的旧绑定报成 authorized。成功写入后的
+    // map-mismatch 分支走各自语义（凭据已落盘，不适用本判据）。
     async function answerFromStoredBinding(res, directories, root) {
         const record = await readBindingRecordFor(directories);
         const connectInvalidNow = connectInvalidFor(root);
