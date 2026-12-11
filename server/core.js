@@ -2400,7 +2400,17 @@ function createCore(deps) {
                 // 再等一个周期，按当前存储态如实回答。
                 if (connectSessions.get(root) !== session) {
                     const record = await readBindingRecordFor(directories);
-                    sendJson(res, 200, record && connectInvalidFor(root) === null
+                    // 与无会话分支同源：读盘期间可能刚开始 logout/失效清理，
+                    // 只查 connectInvalid 会把「信封尚在、凭据正在被撤销」的
+                    // 旧绑定报成 authorized。在途集合与 logout 标记都要看。
+                    const connectInvalidNow = connectInvalidFor(root);
+                    const invalidPending = deferredInvalidation.has(root)
+                        || deferredSettling.has(root)
+                        || invalidationClearing.has(root)
+                        || isLogoutInFlight(root)
+                        || (connectInvalidNow !== null
+                            && connectInvalidNow.reason === LOGIN_INVALID_REASON);
+                    sendJson(res, 200, record && connectInvalidNow === null && !invalidPending
                         ? { status: 'authorized', ...(record.username ? { username: record.username } : {}) }
                         : { status: 'invalid' });
                     return;

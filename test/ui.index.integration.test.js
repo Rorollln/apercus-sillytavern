@@ -2616,6 +2616,9 @@ test('logout resets the contract-failure latch so a later legal status can resum
         // /status 都因 seenErrorSeq=0 永远解不开，轮询与死链一起卡住。
         assert.equal(mod.state.connectContractFailed, false);
         assert.equal(mod.state.connectError, null);
+        // 会话已由服务端删除：回退链接指向的授权页已失效，必须收回。
+        assert.equal(mod.els.connectLink.hidden, true);
+        assert.equal(mod.state.connectFallback, false);
 
         // 退出后另一标签/服务端重新发起连接：合法 pending 必须恢复轮询。
         queryFixtures.status = { ...statusPayload(), state: 'pending', connect_pending: true };

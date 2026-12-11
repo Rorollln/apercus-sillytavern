@@ -2133,6 +2133,41 @@ test('session TTL expiry during a failed approved write revokes the pending cred
     assert.equal(polled.json().status, 'invalid');
 });
 
+test('failed write with an expired session answers from the old binding when nothing is in flight', async () => {
+    let releaseWrite = null;
+    const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
+    let resolvePoll = null;
+    const gateway = makeGateway({ poll: () => new Promise((resolve) => { resolvePoll = resolve; }) });
+    const h = buildCore({ gateway, writeGate, failWrites: 1 });
+    // 旧绑定仍在：新取件写入失败且会话过期后，poll 应按存储态回答旧授权。
+    h.store.records.set('/u/alice', {
+        loginCredential: 'cred_old',
+        key: 'old-key',
+        username: 'alice',
+    });
+    await call(h.core.handlers.connect, connectReq());
+    h.tick(5500);
+    const pollPromise = call(h.core.handlers.connectStatus, statusReq());
+    await flush();
+    resolvePoll({
+        status: 'approved',
+        connect: {
+            loginCredential: LOGIN_CREDENTIAL,
+            key: BINDING_KEY,
+            username: 'alice',
+        },
+    });
+    await flush();
+    h.tick(16 * 60 * 1000);
+    await call(h.core.handlers.status, plainStatusReq());
+    releaseWrite();
+    const polled = await pollPromise;
+    assert.equal(polled.statusCode, 200);
+    assert.deepEqual(polled.json(), { status: 'authorized', username: 'alice' });
+    assert.deepEqual(h.gateway.calls.logout, [LOGIN_CREDENTIAL],
+        '未被接受的取件凭据必须撤销');
+});
+
 test('a concurrent connect status during an approved write retry answers pending without polling', async () => {
     // 第一次写立即放过（用于产生一次写失败），第二次写挂起，制造写入窗口。
     let gateCalls = 0;

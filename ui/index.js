@@ -1929,6 +1929,10 @@ async function doLogout() {
     }
     // F11：服务端确认本地两命名空间已清；本地“插件持有 Custom key”记录归零。
     antitrunc.customKeyPresent = false;
+    // 成功退出后连接会话已由服务端删除：回退链接指向的授权页已失效，收回。
+    // 失败分支不收（服务端可能仍保留授权，用户需要重试或走门户）。
+    hideConnectLink();
+    state.connectFallback = false;
     // W9/W10：服务端确认两命名空间已清；若 Custom 清理结果不确定
     // (custom_cleared=false)，强制清空 Custom URL，避免残留 key 配对。
     const customClearConfirmed = payload.custom_cleared === true;
