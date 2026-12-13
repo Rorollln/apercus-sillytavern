@@ -189,6 +189,7 @@ let modelDialogCancel = null;
 let modelDialogName = null;
 let modelDialogSwitchSource = false;
 let modelOpener = null;
+let popoverOpen = false;
 
 // F7：ST 1.17.0 的 getContext() 每次返回新对象、onlineStatus / oai_settings 等
 // 是值快照。渲染/计量前重新取一次，避免把启动时的旧状态永久缓存。
@@ -547,12 +548,210 @@ function buildQuickButton() {
     const button = h('button', 'menu_button ag-quick');
     button.type = 'button';
     button.id = 'apercus_gateway_quick';
-    button.title = 'Apercus Gateway 状态与模型';
+    button.title = 'Apercus Gateway 状态、模型与额度';
     button.setAttribute('aria-label', 'Apercus Gateway');
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-controls', 'apercus_gateway_popover');
+    button.setAttribute('aria-expanded', 'false');
     const label = h('span', 'ag-quick-label', 'Apercus');
     button.append(label);
-    button.addEventListener('click', openPanel);
+    button.addEventListener('click', togglePopover);
     return button;
+}
+
+function buildPopover() {
+    const root = h('div', 'ag-popover');
+    root.id = 'apercus_gateway_popover';
+    root.hidden = true;
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-modal', 'false');
+    root.setAttribute('aria-labelledby', 'apercus_gateway_popover_title');
+
+    const head = h('div', 'ag-pop-head');
+    const title = h('strong', 'ag-pop-title', 'Apercus Gateway');
+    title.id = 'apercus_gateway_popover_title';
+    const dot = h('span', 'ag-dot ag-dot-unknown');
+    dot.setAttribute('aria-hidden', 'true');
+    const close = h('button', 'menu_button ag-pop-close', '×');
+    close.type = 'button';
+    close.setAttribute('aria-label', '关闭悬浮窗');
+    head.append(title, dot, close);
+
+    const status = h('p', 'ag-pop-status', '正在读取插件状态…');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    const modelsTitle = h('h5', 'ag-section-title', '模型');
+    const modelSelect = h('select', 'text_pole ag-model-select ag-pop-model-select');
+    modelSelect.id = 'apercus_gateway_popover_model';
+    modelSelect.setAttribute('aria-label', '选择模型（Custom 源）');
+    modelSelect.disabled = true;
+    const modelsNote = h('p', 'ag-note', '登录后可用。');
+    modelSelect.addEventListener('change', () => {
+        const name = modelSelect.value;
+        // 刷新在途时下拉本应已禁用；这里再兜一层，避免旧目录条目被提交。
+        if (state.modelsPending) {
+            renderModels();
+            return;
+        }
+        const item = state.models && state.models.items.find((entry) => entry.name === name);
+        if (!item || !L.isModelSelectable(item, true)) {
+            renderModels();
+            return;
+        }
+        openModelDialog(name, modelSelect);
+    });
+
+    const quotaLine = h('div', 'ag-pop-quota');
+    const quotaLabel = h('span', 'ag-quota-label', '当前剩余额度');
+    const quotaValue = h('span', 'ag-quota-value', '—');
+    quotaValue.id = 'apercus_gateway_popover_quota';
+    quotaLine.append(quotaLabel, quotaValue);
+
+    const foot = h('div', 'ag-pop-foot');
+    const refresh = h('button', 'menu_button ag-btn', '刷新');
+    refresh.type = 'button';
+    const panelButton = h('button', 'menu_button ag-btn', '完整面板');
+    panelButton.type = 'button';
+    foot.append(refresh, panelButton);
+
+    root.append(head, status, modelsTitle, modelSelect, modelsNote, quotaLine, foot);
+    document.body.append(root);
+
+    close.addEventListener('click', () => closePopover(true));
+    refresh.addEventListener('click', () => { void refreshPopover(); });
+    panelButton.addEventListener('click', () => {
+        closePopover(false);
+        openPanel();
+    });
+
+    return { root, dot, status, close, modelSelect, modelsNote, quotaLabel, quotaValue, refresh };
+}
+
+function togglePopover() {
+    if (popoverOpen) closePopover(true);
+    else openPopover();
+}
+
+function openPopover() {
+    if (!els || !els.popover || popoverOpen) return;
+    popoverOpen = true;
+    els.popover.root.hidden = false;
+    els.quick.setAttribute('aria-expanded', 'true');
+    positionPopover();
+    // 不从 renderStatus 重画：初次 /status 在途时，状态与错误都为空，失败
+    // 分支会把「正在读取插件状态…」覆盖成「未知错误」。直接沿用面板当前
+    // 文案，响应回来后再由 renderStatus 的包装同步。
+    syncPopoverStatus();
+    renderModels();
+    renderBalance();
+    els.popover.close.focus({ preventScroll: true });
+    document.addEventListener('pointerdown', onPopoverPointerDown, true);
+    document.addEventListener('keydown', onPopoverKeydown);
+    window.addEventListener('resize', positionPopover);
+    // 复用「刷新」按钮的同一条链路：按钮进入禁用态，重复点击不会并发请求。
+    void refreshPopover();
+}
+
+function closePopover(returnFocus) {
+    if (!els || !els.popover || !popoverOpen) return;
+    popoverOpen = false;
+    els.popover.root.hidden = true;
+    els.quick.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onPopoverPointerDown, true);
+    document.removeEventListener('keydown', onPopoverKeydown);
+    window.removeEventListener('resize', positionPopover);
+    if (returnFocus && typeof els.quick.focus === 'function') {
+        els.quick.focus({ preventScroll: true });
+    }
+}
+
+function onPopoverPointerDown(event) {
+    // 确认弹窗打开时，点弹窗里的按钮不是「点悬浮窗外」。
+    if ((modelDialog && modelDialog.open) || (infoDialog && infoDialog.open)) return;
+    if (!els || !els.popover) return;
+    const target = event.target;
+    if (target && (els.popover.root.contains(target) || (els.quick && els.quick.contains(target)))) {
+        return;
+    }
+    closePopover(false);
+}
+
+function onPopoverKeydown(event) {
+    if (event.key !== 'Escape') return;
+    // Escape 先交给已打开的确认/说明弹窗；否则会连悬浮窗一起关掉。
+    if ((modelDialog && modelDialog.open) || (infoDialog && infoDialog.open)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePopover(true);
+}
+
+function positionPopover() {
+    if (!els || !els.popover || els.popover.root.hidden) return;
+    const bar = document.getElementById('leftSendForm');
+    const anchor = bar || els.quick;
+    const rect = anchor && typeof anchor.getBoundingClientRect === 'function'
+        ? anchor.getBoundingClientRect()
+        : null;
+    const bottom = rect && rect.top > 0
+        ? Math.max(8, Math.round(window.innerHeight - rect.top + 8))
+        : 72;
+    els.popover.root.style.bottom = `${bottom}px`;
+    const available = Math.max(160, window.innerHeight - bottom - 12);
+    els.popover.root.style.maxHeight = `${Math.min(available, Math.round(window.innerHeight * 0.7))}px`;
+}
+
+function syncPopoverStatus() {
+    if (!els || !els.popover) return;
+    els.popover.status.textContent = els.statusLine.textContent;
+    els.popover.dot.className = els.dot.className;
+}
+
+function modelOptionsSignature(select) {
+    return JSON.stringify(Array.from(select.children)
+        .filter((child) => child.tagName === 'OPTION')
+        .map((option) => [option.value, option.textContent, option.disabled]));
+}
+
+function syncPopoverModels() {
+    if (!els || !els.popover) return;
+    const source = els.modelsSelect;
+    const target = els.popover.modelSelect;
+    // 只在选项真的变化时重建：周期 /status 刷新也会走到这里，无差别重建会把
+    // 用户正打开的原生下拉关掉。禁用态/选中值单独同步，不触发重建。
+    if (modelOptionsSignature(source) !== modelOptionsSignature(target)) {
+        clear(target);
+        for (const option of Array.from(source.children)) {
+            if (option.tagName !== 'OPTION') continue;
+            const copy = document.createElement('option');
+            copy.value = option.value;
+            copy.textContent = option.textContent;
+            copy.disabled = option.disabled;
+            target.append(copy);
+        }
+    }
+    if (target.value !== source.value) target.value = source.value;
+    if (target.disabled !== source.disabled) target.disabled = source.disabled;
+    els.popover.modelsNote.textContent = els.modelsNote.textContent;
+    els.popover.modelsNote.className = els.modelsNote.className;
+}
+
+function syncPopoverQuota() {
+    if (!els || !els.popover) return;
+    els.popover.quotaLabel.textContent = els.quotaPreviewLabel.textContent;
+    els.popover.quotaValue.textContent = els.quotaPreviewValue.textContent;
+    els.popover.quotaValue.className = els.quotaPreviewValue.className;
+}
+
+async function refreshPopover() {
+    if (!els || !els.popover || els.popover.refresh.disabled) return;
+    els.popover.refresh.disabled = true;
+    try {
+        await refreshStatus();
+        await Promise.all([refreshModels(), refreshBalance(), refreshAccountSummary()]);
+    } finally {
+        els.popover.refresh.disabled = false;
+    }
 }
 
 function attach() {
@@ -571,6 +770,7 @@ function attach() {
         quick.hidden = true;
     }
     els.quick = quick;
+    els.popover = buildPopover();
 
     buildInfoDialog();
     buildModelDialog();
@@ -1389,6 +1589,11 @@ function renderStatusLine() {
 }
 
 function renderStatus() {
+    renderStatusPanel();
+    syncPopoverStatus();
+}
+
+function renderStatusPanel() {
     if (!els) return;
     refreshCtx();
     if (state.statusError || !state.status) {
@@ -2111,6 +2316,14 @@ async function refreshModels() {
     state.modelsPending = true;
     setQueryButtonsDisabled(false);
     els.modelsSelect.disabled = true;
+    if (els.popover) {
+        // 与面板下拉同步进入禁用态：否则刷新在途时，悬浮窗仍能选中旧目录里
+        // 即将被新目录移除的模型；确认弹窗捕获的是刷新前的名字，服务端又不
+        // 复核成员资格，会绕过面板的旧目录防线。
+        els.popover.modelSelect.disabled = true;
+        els.popover.modelsNote.textContent = '正在读取模型目录…';
+        els.popover.modelsNote.className = 'ag-note';
+    }
     els.modelsNote.textContent = '正在读取模型目录…';
     const generation = state.authGeneration;
     const result = await request('/models');
@@ -2156,6 +2369,11 @@ async function refreshModels() {
 }
 
 function renderModels() {
+    renderModelsPanel();
+    syncPopoverModels();
+}
+
+function renderModelsPanel() {
     if (!els) return;
     const select = els.modelsSelect;
     select.disabled = true;
@@ -2536,6 +2754,11 @@ function formatObservedAt(seconds) {
 }
 
 function renderBalance() {
+    renderBalancePanel();
+    syncPopoverQuota();
+}
+
+function renderBalancePanel() {
     if (!els) return;
     renderQuotaPreview();
     clear(els.balanceList);
