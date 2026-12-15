@@ -381,7 +381,10 @@
 
 .ag-popover {
     box-sizing: border-box;
-    position: fixed;
+    /* ST 窄屏布局会把 html 高度压成 0 且保留 transform，fixed 的 bottom 会相对
+       0 高盒子计算而跑到屏幕外；absolute 在窄屏相对 fixed 的 body、桌面相对
+       初始包含块，两边都能贴住输入栏。 */
+    position: absolute;
     right: 12px;
     /* bottom / max-height 是脚本定位前的兜底；打开后由 positionPopover 写内联样式覆盖。 */
     bottom: 72px;

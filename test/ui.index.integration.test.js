@@ -125,6 +125,7 @@ function installDom() {
         readyState: 'loading',
         body,
         nativeInputs,
+        listeners: Object.create(null),
         createElement(tag) { return makeElement(tag); },
         getElementById(id) {
             if (id === 'extensions_settings' || id === 'extensions_settings2') return settingsRoot;
@@ -132,8 +133,16 @@ function installDom() {
             return null;
         },
         querySelector() { return null; },
-        addEventListener() {},
-        removeEventListener() {},
+        addEventListener(type, handler, capture) {
+            if (!this.listeners[type]) this.listeners[type] = [];
+            this.listeners[type].push({ handler, capture: !!capture });
+        },
+        removeEventListener(type, handler, capture) {
+            const list = this.listeners[type];
+            if (!Array.isArray(list)) return;
+            const index = list.findIndex((entry) => entry.handler === handler && entry.capture === !!capture);
+            if (index >= 0) list.splice(index, 1);
+        },
     };
     globalThis.document = documentStub;
     return documentStub;
@@ -158,10 +167,20 @@ function installWindow() {
             return id;
         },
         clearInterval: globalThis.clearInterval,
-        addEventListener(type, handler) {
-            if (type === 'focus' && typeof handler === 'function') windowListeners.focus.push(handler);
+        addEventListener(type, handler, capture) {
+            if (type === 'focus' && typeof handler === 'function') {
+                windowListeners.focus.push(handler);
+                return;
+            }
+            if (!windowListeners[type]) windowListeners[type] = [];
+            windowListeners[type].push({ handler, capture: !!capture });
         },
-        removeEventListener() {},
+        removeEventListener(type, handler, capture) {
+            const list = windowListeners[type];
+            if (!Array.isArray(list)) return;
+            const index = list.findIndex((entry) => entry.handler === handler && entry.capture === !!capture);
+            if (index >= 0) list.splice(index, 1);
+        },
         open(url) {
             openCalls.push(url);
             return {
@@ -3319,6 +3338,36 @@ test('opening the popover only refreshes status, not the shared rate-limited que
     assert.equal(summaryCalls, before.summary, '打开浮层不重拉摘要');
     assert.equal(mod.els.popover.root.hidden, false, '浮层已打开');
     mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('popover Escape handling is capture-phase on window and cleaned up on close', async () => {
+    resetAll();
+    mod.closePopover(false);
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    mod.openPopover();
+    await settle();
+    const keydown = windowListeners.keydown || [];
+    assert.equal(keydown.length, 1, '打开浮层注册一个 window keydown 监听');
+    assert.equal(keydown[0].capture, true, '必须用捕获阶段，抢在 ST 的 document 处理之前');
+    assert.equal((globalThis.document.listeners.keydown || []).length, 0, '浮层不往 document 挂 keydown');
+    const pointerdown = globalThis.document.listeners.pointerdown || [];
+    assert.equal(pointerdown.length, 1, '打开浮层注册一个 document pointerdown 监听');
+    assert.equal(pointerdown[0].capture, true, 'pointerdown 用捕获阶段以处理点外部');
+    assert.equal((windowListeners.resize || []).length, 1, '打开浮层注册 resize 监听');
+    let prevented = false;
+    let stopped = false;
+    keydown[0].handler({
+        key: 'Escape',
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+    });
+    assert.equal(mod.els.popover.root.hidden, true, 'Escape 收起浮层');
+    assert.equal(prevented, true, 'Escape 阻止默认行为');
+    assert.equal(stopped, true, 'Escape 不继续传到 ST 的 document 监听');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后移除 keydown 监听');
+    assert.equal((windowListeners.resize || []).length, 0, '关闭后移除 resize 监听');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后移除 pointerdown 监听');
     mod.stopStatusRefresh();
 });
 
