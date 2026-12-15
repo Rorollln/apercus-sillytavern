@@ -133,6 +133,7 @@ function installDom() {
         },
         querySelector() { return null; },
         addEventListener() {},
+        removeEventListener() {},
     };
     globalThis.document = documentStub;
     return documentStub;
@@ -148,6 +149,7 @@ function installWindow() {
         messages: [],
     };
     globalThis.window = {
+        innerHeight: 720,
         setTimeout: globalThis.setTimeout,
         clearTimeout: globalThis.clearTimeout,
         setInterval: (handler, ms) => {
@@ -159,6 +161,7 @@ function installWindow() {
         addEventListener(type, handler) {
             if (type === 'focus' && typeof handler === 'function') windowListeners.focus.push(handler);
         },
+        removeEventListener() {},
         open(url) {
             openCalls.push(url);
             return {
@@ -489,7 +492,7 @@ async function loadUiModule() {
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
-        + 'pollConnectOnce, cleanupTimers };\n'
+        + 'openPopover, closePopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
     const url = `data:text/javascript;base64,${Buffer.from(transformed, 'utf8').toString('base64')}`;
@@ -3247,6 +3250,7 @@ test('a model catalog refresh keeps the select closed so a stale entry cannot be
     await mod.refreshModels();
     await settle();
     assert.equal(mod.els.modelsSelect.disabled, false, '目录就绪时下拉可用');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '目录就绪时浮层下拉同样可用');
 
     const gate = makeDeferred();
     queryFixtures.modelsDeferred = [{
@@ -3257,17 +3261,65 @@ test('a model catalog refresh keeps the select closed so a stale entry cannot be
     await settle();
     assert.equal(mod.state.modelsPending, true, '刷新在途');
     assert.equal(mod.els.modelsSelect.disabled, true, '在途时下拉必须关闭');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '在途时浮层下拉同样关闭');
     assert.equal(mod.els.modelsReapply.disabled, true, '在途时按钮同样关闭');
 
     // 期间一次普通渲染（例如 /status 周期刷新）不得把它打开。
     mod.renderModels();
     assert.equal(mod.els.modelsSelect.disabled, true, '渲染不得越过在途状态放开下拉');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '渲染不得越过在途状态放开浮层下拉');
+
+    // 即使程序化派发 change，在途时面板与浮层都不得打开确认弹窗或提交旧目录条目。
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    for (const select of [mod.els.modelsSelect, mod.els.popover.modelSelect]) {
+        select.value = 'model-b';
+        for (const handler of select.listeners.change || []) {
+            handler({ target: select });
+        }
+        assert.equal(mod.modelDialog.open, false, '在途时 change 不得弹确认弹窗');
+    }
+    assert.equal(applyCalls.length, 0, '在途时 change 不得请求 /apply-model');
 
     gate.resolve();
     await pending;
     await settle();
     assert.equal(mod.els.modelsSelect.disabled, false, '刷新落定后恢复');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '刷新落定后浮层下拉恢复');
     assert.equal(modelOption('model-b'), null, '目录已按新响应替换');
+    assert.equal(
+        mod.els.popover.modelSelect.children.find((option) => option.value === 'model-b') || null,
+        null,
+        '浮层目录同步替换，不保留旧条目',
+    );
+});
+
+test('opening the popover only refreshes status, not the shared rate-limited queries', async () => {
+    // /models、/balance、/account-summary 与 /keys 共用 60 次/分限流；
+    // 反复开合浮层不应每次把三个查询都打一遍，打开只刷新 /status。
+    resetAll();
+    mod.closePopover(false);
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    await Promise.all([mod.refreshModels(), mod.refreshBalance(), mod.refreshAccountSummary()]);
+    await settle();
+    await settle();
+    const before = {
+        status: statusCalls,
+        models: modelsCalls,
+        balance: balanceCalls,
+        summary: summaryCalls,
+    };
+    mod.openPopover();
+    await settle();
+    await settle();
+    assert.equal(statusCalls, before.status + 1, '打开浮层刷新一次 /status');
+    assert.equal(modelsCalls, before.models, '打开浮层不重拉模型目录');
+    assert.equal(balanceCalls, before.balance, '打开浮层不重拉余额');
+    assert.equal(summaryCalls, before.summary, '打开浮层不重拉摘要');
+    assert.equal(mod.els.popover.root.hidden, false, '浮层已打开');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
 });
 
 test('a periodic status refresh that preempts the focus check still refreshes the summary', async () => {

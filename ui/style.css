@@ -383,6 +383,7 @@
     box-sizing: border-box;
     position: fixed;
     right: 12px;
+    /* bottom / max-height 是脚本定位前的兜底；打开后由 positionPopover 写内联样式覆盖。 */
     bottom: 72px;
     z-index: 30000;
     width: min(360px, calc(100vw - 24px));

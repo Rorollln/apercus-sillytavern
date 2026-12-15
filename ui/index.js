@@ -44,6 +44,12 @@ import * as L from './logic.mjs';
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
 const PLAN_TIMEOUT_MS = 30000;
+// 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
+// 打开后由 positionPopover 写内联样式覆盖。
+const POPOVER_EDGE_GAP_PX = 8;
+const POPOVER_FALLBACK_BOTTOM_PX = 72;
+const POPOVER_VIEWPORT_MARGIN_PX = 12;
+const POPOVER_MAX_HEIGHT_RATIO = 0.7;
 
 const state = {
     status: null,
@@ -319,15 +325,7 @@ function buildPanel() {
         openModelDialog(currentModel, modelsReapply);
     });
     modelsList.append(modelsSelect, modelsReapply);
-    modelsSelect.addEventListener('change', () => {
-        const name = modelsSelect.value;
-        const item = state.models && state.models.items.find((entry) => entry.name === name);
-        if (!item || !L.isModelSelectable(item, true)) {
-            renderModels();
-            return;
-        }
-        openModelDialog(name, modelsSelect);
-    });
+    modelsSelect.addEventListener('change', () => onModelSelectChange(modelsSelect));
     const modelsNote = h('p', 'ag-note', '登录后可用。');
 
     // 额度区：收起时只给「当前剩余额度」一个数，展开后才露出明细。摘要优先
@@ -587,20 +585,7 @@ function buildPopover() {
     modelSelect.setAttribute('aria-label', '选择模型（Custom 源）');
     modelSelect.disabled = true;
     const modelsNote = h('p', 'ag-note', '登录后可用。');
-    modelSelect.addEventListener('change', () => {
-        const name = modelSelect.value;
-        // 刷新在途时下拉本应已禁用；这里再兜一层，避免旧目录条目被提交。
-        if (state.modelsPending) {
-            renderModels();
-            return;
-        }
-        const item = state.models && state.models.items.find((entry) => entry.name === name);
-        if (!item || !L.isModelSelectable(item, true)) {
-            renderModels();
-            return;
-        }
-        openModelDialog(name, modelSelect);
-    });
+    modelSelect.addEventListener('change', () => onModelSelectChange(modelSelect));
 
     const quotaLine = h('div', 'ag-pop-quota');
     const quotaLabel = h('span', 'ag-quota-label', '当前剩余额度');
@@ -647,10 +632,12 @@ function openPopover() {
     renderBalance();
     els.popover.close.focus({ preventScroll: true });
     document.addEventListener('pointerdown', onPopoverPointerDown, true);
-    document.addEventListener('keydown', onPopoverKeydown);
+    // 捕获阶段先于 ST 注册在 document 上的 keydown（Escape 会关编辑器/停止生成）。
+    window.addEventListener('keydown', onPopoverKeydown, true);
     window.addEventListener('resize', positionPopover);
-    // 复用「刷新」按钮的同一条链路：按钮进入禁用态，重复点击不会并发请求。
-    void refreshPopover();
+    // 打开只刷新 /status：/models、/balance、/account-summary 与 /keys 共用
+    // 60 次/分限流，反复开合浮层不应把额度打光；需要最新数据时点「刷新」。
+    void refreshStatus();
 }
 
 function closePopover(returnFocus) {
@@ -659,7 +646,7 @@ function closePopover(returnFocus) {
     els.popover.root.hidden = true;
     els.quick.setAttribute('aria-expanded', 'false');
     document.removeEventListener('pointerdown', onPopoverPointerDown, true);
-    document.removeEventListener('keydown', onPopoverKeydown);
+    window.removeEventListener('keydown', onPopoverKeydown, true);
     window.removeEventListener('resize', positionPopover);
     if (returnFocus && typeof els.quick.focus === 'function') {
         els.quick.focus({ preventScroll: true });
@@ -694,11 +681,19 @@ function positionPopover() {
         ? anchor.getBoundingClientRect()
         : null;
     const bottom = rect && rect.top > 0
-        ? Math.max(8, Math.round(window.innerHeight - rect.top + 8))
-        : 72;
+        ? Math.max(
+            POPOVER_EDGE_GAP_PX,
+            Math.round(window.innerHeight - rect.top + POPOVER_EDGE_GAP_PX),
+        )
+        : POPOVER_FALLBACK_BOTTOM_PX;
     els.popover.root.style.bottom = `${bottom}px`;
-    const available = Math.max(160, window.innerHeight - bottom - 12);
-    els.popover.root.style.maxHeight = `${Math.min(available, Math.round(window.innerHeight * 0.7))}px`;
+    // 不设固定下限：输入栏上方空间不足时，硬撑高度会把关闭按钮和状态行推出屏幕上沿。
+    const space = window.innerHeight - bottom - POPOVER_VIEWPORT_MARGIN_PX;
+    const maxHeight = Math.max(
+        0,
+        Math.min(space, Math.round(window.innerHeight * POPOVER_MAX_HEIGHT_RATIO)),
+    );
+    els.popover.root.style.maxHeight = `${maxHeight}px`;
 }
 
 function syncPopoverStatus() {
@@ -866,6 +861,22 @@ function buildModelDialog() {
         modelDialogName = null;
         modelDialogSwitchSource = false;
     });
+}
+
+function onModelSelectChange(select) {
+    const name = select.value;
+    // 刷新在途时下拉本应已禁用；这里再兜一层，避免旧目录条目被提交到
+    // 不复核成员资格的 /apply-model。面板与浮层共用这一份守卫。
+    if (state.modelsPending) {
+        renderModels();
+        return;
+    }
+    const item = state.models && state.models.items.find((entry) => entry.name === name);
+    if (!item || !L.isModelSelectable(item, true)) {
+        renderModels();
+        return;
+    }
+    openModelDialog(name, select);
 }
 
 function openModelDialog(modelName, opener) {
@@ -1576,6 +1587,7 @@ function renderStatusLine() {
     if (!els || !els.statusLine) return;
     if (state.statusError || !state.status) {
         els.statusLine.textContent = `插件状态不可用：${state.statusError || '未知错误'}`;
+        syncPopoverStatus();
         return;
     }
     // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
@@ -1586,6 +1598,7 @@ function renderStatusLine() {
         : null);
     const stText = liveState === 'connected' ? '已连接' : liveState === 'disconnected' ? '未连接' : '未知';
     els.statusLine.textContent = `${statusStateLabel(state.status.value)} · 酒馆连接：${stText}`;
+    syncPopoverStatus();
 }
 
 function renderStatus() {
