@@ -7,7 +7,8 @@
  * - strip every complete tag, plus a trailing unclosed prefix that starts at
  *   the last `<!--apercus`, contains no `-->`, and is no longer than the full
  *   tag;
- * - source hashes are sha-256 of the tag-stripped body, first 16 hex chars.
+ * - source hashes are sha-256 (UTF-8 bytes) of the tag-stripped body, first
+ *   16 hex chars.
  */
 
 export const RECALL_TAG = '<!--apercus-recall-->';
@@ -41,16 +42,24 @@ export function hasRecallTag(text) {
     return typeof text === 'string' && text.includes(RECALL_TAG);
 }
 
-function stripOnce(text) {
-    let next = text.split(RECALL_TAG).join('');
-    const start = next.lastIndexOf(PARTIAL_TAG_PREFIX);
-    if (start === -1) return next;
-
-    const tail = next.slice(start);
-    if (!tail.includes('-->') && tail.length <= RECALL_TAG.length) {
-        next = next.slice(0, start);
+function stripCompleteTags(text) {
+    let result = text;
+    while (result.includes(RECALL_TAG)) {
+        result = result.split(RECALL_TAG).join('');
     }
-    return next;
+    return result;
+}
+
+function stripTrailingPrefix(text) {
+    let end = text.length;
+    for (;;) {
+        if (end < PARTIAL_TAG_PREFIX.length) break;
+        const start = text.lastIndexOf(PARTIAL_TAG_PREFIX, end - PARTIAL_TAG_PREFIX.length);
+        if (start === -1 || end - start > RECALL_TAG.length) break;
+        if (text.slice(start, end).includes('-->')) break;
+        end = start;
+    }
+    return end === text.length ? text : text.slice(0, end);
 }
 
 /**
@@ -60,13 +69,7 @@ function stripOnce(text) {
  */
 export function stripRecallTags(text) {
     if (typeof text !== 'string') throw new TypeError('text must be a string');
-
-    let result = text;
-    for (;;) {
-        const next = stripOnce(result);
-        if (next === result) return result;
-        result = next;
-    }
+    return stripTrailingPrefix(stripCompleteTags(text));
 }
 
 function rotr(value, bits) {
@@ -147,7 +150,8 @@ function sha256Hex(text) {
 }
 
 /**
- * Source hash: sha-256 of the tag-stripped body, first 16 hex chars.
+ * Source hash: sha-256 (UTF-8 bytes) of the tag-stripped body, first 16 hex
+ * chars.
  * @param {string} text
  */
 export function hashText(text) {

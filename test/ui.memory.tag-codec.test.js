@@ -48,6 +48,12 @@ test('tag codec: stripping rejects non-string input', () => {
     assert.throws(() => T.stripRecallTags(42), TypeError);
 });
 
+test('tag codec: stacked trailing prefixes stop at the first overlong tail', () => {
+    assert.equal(T.stripRecallTags('正文' + T.PARTIAL_TAG_PREFIX.repeat(2000)), '正文');
+    const overlongTail = '正文' + T.PARTIAL_TAG_PREFIX.repeat(2) + 'x'.repeat(11);
+    assert.equal(T.stripRecallTags(overlongTail), overlongTail);
+});
+
 test('tag codec: hash matches sha-256 first 16 hex chars', () => {
     for (const item of fixtures.hashVectors) {
         assert.equal(T.hashText(item.input), item.expected, item.name);
