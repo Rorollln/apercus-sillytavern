@@ -3605,6 +3605,47 @@ test('a catalog refresh still pending after the settings save rolls back and kee
     assert.ok(lastToast('warning').message.includes('不在当前目录'));
 });
 
+test('a render during a pending catalog refresh keeps the loading note in panel and popover', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const gate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: gate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true);
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+
+    // 周期 /status 或直接 renderModels 在刷新在途时重画，不得用旧目录数量覆盖加载提示。
+    mod.renderStatus();
+    assert.equal(mod.state.modelsPending, true);
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.modelsNote.className.includes('ag-warn'), false);
+    assert.equal(mod.els.modelsSelect.disabled, true);
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelSelect.disabled, true);
+    mod.renderModels();
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    assert.ok(mod.els.modelsNote.textContent.includes('共 1 条'));
+    assert.ok(mod.els.popover.modelsNote.textContent.includes('共 1 条'));
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
 test('positionPopover flips below the input bar when there is not enough space above', async () => {
     resetAll();
     mod.els.popover.root.hidden = false;

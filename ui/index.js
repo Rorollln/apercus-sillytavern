@@ -2476,23 +2476,34 @@ function renderModelsPanel() {
         els.modelsNote.className = 'ag-note';
         return;
     }
-    if (state.modelsError) {
+    // 刷新在途时重绘（周期 /status、focus 等）不得用旧目录数量盖掉加载提示；
+    // 下拉仍由下方/末尾的 disabled 逻辑保持关闭。
+    const loading = state.modelsPending;
+    if (loading) {
+        els.modelsNote.textContent = '正在读取模型目录…';
+        els.modelsNote.className = 'ag-note';
+    }
+    if (state.modelsError && !loading) {
         select.append(modelPlaceholder('模型目录不可用'));
         els.modelsNote.textContent = `模型目录不可用：${state.modelsError}`;
         els.modelsNote.className = 'ag-note ag-warn';
         return;
     }
     if (!state.models) {
-        select.append(modelPlaceholder('尚未加载模型目录'));
-        els.modelsNote.textContent = '尚未加载模型目录。';
-        els.modelsNote.className = 'ag-note';
+        select.append(modelPlaceholder(loading ? '正在读取模型目录…' : '尚未加载模型目录'));
+        if (!loading) {
+            els.modelsNote.textContent = '尚未加载模型目录。';
+            els.modelsNote.className = 'ag-note';
+        }
         return;
     }
     const notes = [`共 ${state.models.items.length} 条`, '选择后弹出确认（不代表已连接）'];
     if (state.models.invalidCount > 0) notes.push(`忽略 ${state.models.invalidCount} 条无效条目`);
     if (state.models.truncated) notes.push(`仅显示前 ${L.MAX_CATALOG_ITEMS} 条`);
-    els.modelsNote.textContent = notes.join(' · ');
-    els.modelsNote.className = 'ag-note';
+    if (!loading) {
+        els.modelsNote.textContent = notes.join(' · ');
+        els.modelsNote.className = 'ag-note';
+    }
 
     if (state.models.items.length === 0) {
         select.append(modelPlaceholder('模型目录为空'));
