@@ -3395,6 +3395,29 @@ test('opening the popover only refreshes status, not the shared rate-limited que
     mod.stopStatusRefresh();
 });
 
+test('refreshStatus syncs the loading line to the popover while /status is in flight', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    mod.openPopover();
+    await settle();
+    assert.equal(mod.els.popover.status.textContent, mod.els.statusLine.textContent);
+
+    const gate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: gate.promise, value: statusPayload() }];
+    const pending = mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.statusLine.textContent, '正在读取插件状态…');
+    assert.equal(mod.els.popover.status.textContent, '正在读取插件状态…', '状态在途时浮层同步加载文案');
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.els.popover.status.textContent, mod.els.statusLine.textContent, '状态返回后浮层恢复同步');
+    assert.equal(mod.els.statusLine.textContent.includes('正在读取'), false);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
 test('popover model selection goes through the confirm dialog and /apply-model', async () => {
     resetAll();
     ctx.chatCompletionSettings.chat_completion_source = 'openai';
@@ -3495,6 +3518,91 @@ test('a refresh starting during /status cannot submit a stale selection from the
     assert.ok(lastToast('warning').message.includes('不在当前目录'), '提示模型已不在目录');
     mod.closePopover(false);
     mod.stopStatusRefresh();
+});
+
+test('a catalog change during the settings save rolls back and never calls /apply-model', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://user.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'user-model';
+    await mod.refreshModels();
+    await settle();
+    const beforeSave = saveCount;
+    const saveGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    queryFixtures.models = { items: [{ name: 'model-b', protocol_faces: ['chat'] }] };
+    modelRow('model-a').click();
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a', '保存前已写入待接入模型');
+
+    // 保存挂起期间新目录完成刷新，model-a 被移除。
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    assert.equal(modelOption('model-a'), null);
+    // 模拟原生展示控件停在本次待接入值，回滚必须把它们同步回快照。
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://api.apercus.ai/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-a';
+
+    saveGate.resolve();
+    await settle();
+    assert.equal(applyCalls.length, 0, '保存后复核发现模型已移除，不请求 /apply-model');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://user.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://user.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'user-model');
+    assert.equal(saveCount, beforeSave + 2, '第一次保存 + 回滚落盘');
+    assert.equal(mod.modelDialog.open, false, '不可接入时关闭确认弹窗');
+    assert.ok(lastToast('warning').message.includes('不在当前目录'));
+    assert.ok(lastToast('warning').message.includes('已恢复原 Custom 设置'));
+});
+
+test('a catalog refresh still pending after the settings save rolls back and keeps the dialog open', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    await mod.refreshModels();
+    await settle();
+    const beforeSave = saveCount;
+    const saveGate = makeDeferred();
+    const modelsGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: { items: [{ name: 'model-b', protocol_faces: ['chat'] }] },
+    }];
+    modelRow('model-a').click();
+    mod.modelDialogConfirm.click();
+    await settle();
+    const refreshing = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true);
+
+    saveGate.resolve();
+    await settle();
+    assert.equal(applyCalls.length, 0, '目录仍在刷新时不请求 /apply-model');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://user.example/v1');
+    assert.equal(saveCount, beforeSave + 2, '第一次保存 + 回滚落盘');
+    assert.equal(mod.modelDialog.open, true, '刷新在途时保留弹窗等待重试');
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+    assert.ok(lastToast('warning').message.includes('模型目录正在刷新'));
+    assert.ok(lastToast('warning').message.includes('已恢复原 Custom 设置'));
+
+    modelsGate.resolve();
+    await refreshing;
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '新目录已移除该模型，重试仍被拦截');
+    assert.equal(mod.modelDialog.open, false);
+    assert.ok(lastToast('warning').message.includes('不在当前目录'));
 });
 
 test('positionPopover flips below the input bar when there is not enough space above', async () => {
