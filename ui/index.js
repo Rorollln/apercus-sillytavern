@@ -50,6 +50,8 @@ const POPOVER_EDGE_GAP_PX = 8;
 const POPOVER_FALLBACK_BOTTOM_PX = 72;
 const POPOVER_VIEWPORT_MARGIN_PX = 12;
 const POPOVER_MAX_HEIGHT_RATIO = 0.7;
+// 输入栏上方可用高度低于该值时，若下方更宽裕就把浮层翻到输入栏下方。
+const POPOVER_MIN_ABOVE_PX = 160;
 
 const state = {
     status: null,
@@ -680,20 +682,38 @@ function positionPopover() {
     const rect = anchor && typeof anchor.getBoundingClientRect === 'function'
         ? anchor.getBoundingClientRect()
         : null;
-    const bottom = rect && rect.top > 0
-        ? Math.max(
-            POPOVER_EDGE_GAP_PX,
-            Math.round(window.innerHeight - rect.top + POPOVER_EDGE_GAP_PX),
-        )
-        : POPOVER_FALLBACK_BOTTOM_PX;
-    els.popover.root.style.bottom = `${bottom}px`;
-    // 不设固定下限：输入栏上方空间不足时，硬撑高度会把关闭按钮和状态行推出屏幕上沿。
-    const space = window.innerHeight - bottom - POPOVER_VIEWPORT_MARGIN_PX;
+    const style = els.popover.root.style;
+    let space;
+    if (rect && rect.top > 0) {
+        const aboveSpace = rect.top - POPOVER_EDGE_GAP_PX - POPOVER_VIEWPORT_MARGIN_PX;
+        const belowTop = Math.round(rect.bottom + POPOVER_EDGE_GAP_PX);
+        const belowSpace = window.innerHeight - belowTop - POPOVER_VIEWPORT_MARGIN_PX;
+        if (aboveSpace < POPOVER_MIN_ABOVE_PX && belowSpace > aboveSpace) {
+            // 输入栏被拖到顶部附近时上方放不下：翻到输入栏下方，避免 0 高不可见。
+            style.top = `${Math.max(POPOVER_EDGE_GAP_PX, belowTop)}px`;
+            style.bottom = 'auto';
+            space = belowSpace;
+        } else {
+            const bottom = Math.max(
+                POPOVER_EDGE_GAP_PX,
+                Math.round(window.innerHeight - rect.top + POPOVER_EDGE_GAP_PX),
+            );
+            style.bottom = `${bottom}px`;
+            style.top = 'auto';
+            space = aboveSpace;
+        }
+    } else {
+        const bottom = POPOVER_FALLBACK_BOTTOM_PX;
+        style.bottom = `${bottom}px`;
+        style.top = 'auto';
+        space = window.innerHeight - bottom - POPOVER_VIEWPORT_MARGIN_PX;
+    }
+    // 不设固定下限：空间不足时按所在一侧收缩，避免把关闭按钮推出屏幕。
     const maxHeight = Math.max(
         0,
         Math.min(space, Math.round(window.innerHeight * POPOVER_MAX_HEIGHT_RATIO)),
     );
-    els.popover.root.style.maxHeight = `${maxHeight}px`;
+    style.maxHeight = `${maxHeight}px`;
 }
 
 function syncPopoverStatus() {
@@ -863,16 +883,16 @@ function buildModelDialog() {
     });
 }
 
+function modelCatalogStatus(name) {
+    if (state.modelsPending) return 'pending';
+    const item = state.models && state.models.items.find((entry) => entry.name === name);
+    return item && L.isModelSelectable(item, true) ? 'ok' : 'unavailable';
+}
+
 function onModelSelectChange(select) {
     const name = select.value;
-    // 刷新在途时下拉本应已禁用；这里再兜一层，避免旧目录条目被提交到
-    // 不复核成员资格的 /apply-model。面板与浮层共用这一份守卫。
-    if (state.modelsPending) {
-        renderModels();
-        return;
-    }
-    const item = state.models && state.models.items.find((entry) => entry.name === name);
-    if (!item || !L.isModelSelectable(item, true)) {
+    // 刷新在途或目录里已没有/不可接入时一律不弹确认框；确认时还会再复核一次。
+    if (modelCatalogStatus(name) !== 'ok') {
         renderModels();
         return;
     }
@@ -1108,6 +1128,21 @@ function syncNativeCustomDisplay(model, url) {
     }
 }
 
+function rejectUnavailableModelSelection(applySeq, status) {
+    const stillCurrent = applySeq === modelRequestSeq;
+    if (stillCurrent) {
+        modelDialogConfirm.disabled = false;
+        modelDialogConfirm.textContent = '确认选择';
+    }
+    if (status === 'pending') {
+        agToast('warning', '模型目录正在刷新，请等待刷新完成后再确认。');
+    } else {
+        agToast('warning', '模型已不在当前目录或不可接入，请重新选择。');
+        if (stillCurrent && modelDialog && modelDialog.open) modelDialog.close();
+    }
+    renderModels();
+}
+
 async function applyModelSelection() {
     const name = modelDialogName;
     const switchSource = modelDialogSwitchSource === true;
@@ -1144,6 +1179,13 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         }
         agToast('warning', '接入已取消或设置已变更，未请求服务端写入 Custom key。');
         renderModels();
+        return;
+    }
+    // 确认弹窗可以跨过一次目录刷新：确认时按最新目录和 modelsPending 再复核，
+    // 避免把刷新前选中、现已移除/不可接入的模型提交给不复核成员资格的 /apply-model。
+    const catalogStatus = modelCatalogStatus(name);
+    if (catalogStatus !== 'ok') {
+        rejectUnavailableModelSelection(applySeq, catalogStatus);
         return;
     }
     const settings = freshChatSettings();
@@ -1212,6 +1254,39 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         modelDialogConfirm.disabled = false;
         modelDialogConfirm.textContent = '确认选择';
         agToast('error', `设置保存失败：${saved.reason || '未确认落盘'}。未请求服务端写入 Custom key；请检查酒馆设置保存后再试。`);
+        renderModels();
+        return;
+    }
+    // 保存设置期间目录也可能被刷新：在请求服务端写 key 前再复核一次并回滚设置。
+    const latestCatalogStatus = modelCatalogStatus(name);
+    if (latestCatalogStatus !== 'ok') {
+        const restorePresetSeq = presetChangeSeq;
+        restoreModelSettings(settings, snapshot);
+        const restored = await persistSettings();
+        state.settingsSaveUncertain = restored.uncertain === true;
+        if (presetChangeSeq === restorePresetSeq) {
+            syncNativeCustomDisplay(
+                snapshot.customModelOwn ? snapshot.customModel : '',
+                snapshot.customUrlOwn ? snapshot.customUrl : '',
+            );
+            if (latestCatalogStatus === 'pending') {
+                agToast('warning', restored.ok
+                    ? '模型目录正在刷新，已恢复原 Custom 设置，未写入凭据；请等待刷新完成后重试。'
+                    : '模型目录正在刷新：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else {
+                agToast('warning', restored.ok
+                    ? '模型已不在当前目录或不可接入，已恢复原 Custom 设置，未写入凭据。'
+                    : '模型已不在当前目录或不可接入：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            }
+        } else {
+            // 落盘期间又切换了预设：展示以新预设为准，不写回旧快照控件。
+            agToast('warning', '模型目录已刷新：期间预设已变更，请检查当前 Custom 设置。');
+        }
+        if (applySeq === modelRequestSeq) {
+            modelDialogConfirm.disabled = false;
+            modelDialogConfirm.textContent = '确认选择';
+            if (latestCatalogStatus !== 'pending' && modelDialog && modelDialog.open) modelDialog.close();
+        }
         renderModels();
         return;
     }
@@ -1472,6 +1547,8 @@ async function refreshStatus(connectSeqGuard) {
     if (!els) return;
     try {
         els.statusLine.textContent = '正在读取插件状态…';
+        // 状态请求在途时面板和浮层保持一致，避免浮层继续显示旧状态。
+        syncPopoverStatus();
     } catch {
         // 宿主 DOM 异常不得阻断刷新本身。
     }

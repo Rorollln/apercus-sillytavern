@@ -97,6 +97,14 @@ function makeElement(tag) {
             return node;
         },
         get firstChild() { return this.children[0] || null; },
+        contains(node) {
+            let current = node;
+            while (current) {
+                if (current === this) return true;
+                current = current.parentElement;
+            }
+            return false;
+        },
         addEventListener(type, handler) {
             if (!this.listeners[type]) this.listeners[type] = [];
             this.listeners[type].push(handler);
@@ -511,7 +519,7 @@ async function loadUiModule() {
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
-        + 'openPopover, closePopover, pollConnectOnce, cleanupTimers };\n'
+        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
     const url = `data:text/javascript;base64,${Buffer.from(transformed, 'utf8').toString('base64')}`;
@@ -531,8 +539,18 @@ async function settle() {
 // ---------- 测试辅助 ----------
 
 function resetAll() {
+    mod.closePopover(false);
     mod.stopStatusRefresh();
     mod.stopConnectPolling();
+    // 浮层监听器与在途标记不跨用例遗留（用例中途失败时也不污染后续用例）。
+    if (windowListeners) {
+        delete windowListeners.keydown;
+        delete windowListeners.resize;
+    }
+    if (globalThis.document && globalThis.document.listeners) {
+        delete globalThis.document.listeners.keydown;
+        delete globalThis.document.listeners.pointerdown;
+    }
     ctx.chatCompletionSettings = makeSettings();
     ctx.extensionSettings = {};
     ctx.chat = [];
@@ -577,6 +595,10 @@ function resetAll() {
     mod.state.summary = null;
     mod.state.summaryError = null;
     mod.state.summaryGeneration = '';
+    mod.state.keysPending = false;
+    mod.state.modelsPending = false;
+    mod.state.balancePending = false;
+    mod.state.summaryPending = false;
     mod.state.quotaBindingConflict = false;
     mod.state.quotaConflictHoldStatus = false;
     // 单调自增（不清零）：上一测试遗留的在途余额响应会因序号不符被丢弃。
@@ -3337,13 +3359,239 @@ test('opening the popover only refreshes status, not the shared rate-limited que
     assert.equal(balanceCalls, before.balance, '打开浮层不重拉余额');
     assert.equal(summaryCalls, before.summary, '打开浮层不重拉摘要');
     assert.equal(mod.els.popover.root.hidden, false, '浮层已打开');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'true', '打开后快捷按钮标记已展开');
+    assert.equal(
+        mod.els.popover.status.textContent,
+        mod.els.statusLine.textContent,
+        '浮层状态与面板状态同源',
+    );
+    assert.equal(
+        mod.els.popover.quotaValue.textContent,
+        mod.els.quotaPreviewValue.textContent,
+        '浮层额度与面板摘要同源',
+    );
+    assert.equal(
+        mod.els.popover.modelsNote.textContent,
+        mod.els.modelsNote.textContent,
+        '浮层模型说明与面板一致',
+    );
+
+    const refreshBefore = {
+        status: statusCalls,
+        models: modelsCalls,
+        balance: balanceCalls,
+        summary: summaryCalls,
+    };
+    mod.els.popover.refresh.click();
+    await settle();
+    await settle();
+    assert.equal(statusCalls, refreshBefore.status + 1, '刷新按钮刷新状态');
+    assert.equal(modelsCalls, refreshBefore.models + 1, '刷新按钮刷新模型目录');
+    assert.equal(balanceCalls, refreshBefore.balance + 1, '刷新按钮刷新余额');
+    assert.equal(summaryCalls, refreshBefore.summary + 1, '刷新按钮刷新摘要');
+    assert.equal(mod.els.popover.refresh.disabled, false, '刷新完成后按钮恢复');
+
     mod.closePopover(false);
     mod.stopStatusRefresh();
 });
 
+test('popover model selection goes through the confirm dialog and /apply-model', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const select = mod.els.popover.modelSelect;
+    assert.equal(select.disabled, false, '浮层下拉可用');
+    const before = applyCalls.length;
+    select.value = 'model-a';
+    for (const handler of select.listeners.change || []) handler({ target: select });
+    assert.equal(mod.modelDialog.open, true, '浮层选模型仍需确认弹窗');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, before + 1, '确认后请求 /apply-model');
+    assert.deepEqual(applyCalls[applyCalls.length - 1], { model: 'model-a', switchSource: true });
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.equal(mod.els.popover.root.hidden, false, '确认后浮层保持打开');
+    assert.equal(select.value, 'model-a', '浮层下拉同步到新模型');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('a refresh starting during /status cannot submit a stale selection from the old catalog', async () => {
+    // /status 在途时 modelsPending 仍为 false，旧目录下拉可用。用户可能在这段
+    // 窗口打开确认弹窗；随后 /status 返回并开始拉新目录，新目录移除了该模型。
+    // 确认与写设置前都必须重新核对目录（服务端 /apply-model 不复核成员资格）。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    queryFixtures.status = statusPayload();
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '目录就绪时浮层下拉可用');
+
+    const statusGate = makeDeferred();
+    const modelsGate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const refreshing = mod.refreshPopover();
+    await settle();
+    assert.equal(mod.state.modelsPending, false, '/status 在途时目录刷新尚未开始');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '复现窗口内下拉仍开放');
+
+    // /status 在途时从旧目录选中 model-b，打开确认弹窗。
+    mod.els.popover.modelSelect.value = 'model-b';
+    for (const handler of mod.els.popover.modelSelect.listeners.change || []) {
+        handler({ target: mod.els.popover.modelSelect });
+    }
+    assert.equal(mod.modelDialog.open, true, '旧目录条目打开确认弹窗');
+
+    // /status 返回 → 新目录刷新开始在途。
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.modelsPending, true, '目录刷新在途');
+    assert.equal(mod.modelDialog.open, true, '确认弹窗仍开着');
+
+    // 在途时确认：不得写设置、不得请求 /apply-model。
+    const beforeSave = saveCount;
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '在途时确认不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '在途时确认不得写设置');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model', 'Custom 模型保持原值');
+    assert.ok(lastToast('warning').message.includes('正在刷新'), '提示等待目录刷新');
+    assert.equal(mod.modelDialogConfirm.disabled, false, '确认按钮恢复可重试');
+    assert.equal(mod.modelDialog.open, true, '等待刷新时弹窗保留');
+
+    // 新目录移除 model-b；刷新落定后再确认仍必须拦截。
+    modelsGate.resolve();
+    await refreshing;
+    await settle();
+    assert.equal(mod.state.modelsPending, false, '目录刷新落定');
+    assert.equal(modelOption('model-b'), null, '新目录已移除 model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '已移除模型确认不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '已移除模型确认不得写设置');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(mod.modelDialog.open, false, '已移除模型的确认弹窗关闭');
+    assert.ok(lastToast('warning').message.includes('不在当前目录'), '提示模型已不在目录');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('positionPopover flips below the input bar when there is not enough space above', async () => {
+    resetAll();
+    mod.els.popover.root.hidden = false;
+    const quick = mod.els.quick;
+    let rect = { top: 10, bottom: 60, left: 0, right: 100, width: 100, height: 50 };
+    quick.getBoundingClientRect = () => rect;
+    try {
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, '68px', '输入栏贴近顶部时翻到下方');
+        assert.equal(mod.els.popover.root.style.bottom, 'auto');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px', '低于 70vh 时受 70vh 约束');
+
+        // 上方空间不足但下方更大：翻到下方并按下方可用空间收紧。
+        rect = { top: 40, bottom: 300, left: 0, right: 100, width: 100, height: 260 };
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, '308px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '400px');
+
+        // 默认底部输入栏：向上展开，max-height 不超过 70vh。
+        rect = { top: 650, bottom: 700, left: 0, right: 100, width: 100, height: 50 };
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, 'auto', '空间足够时回到输入栏上方');
+        assert.equal(mod.els.popover.root.style.bottom, '78px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px');
+
+        // 没有布局信息时使用兜底 bottom。
+        delete quick.getBoundingClientRect;
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.bottom, '72px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px');
+    } finally {
+        delete quick.getBoundingClientRect;
+        mod.els.popover.root.hidden = true;
+    }
+});
+
+test('pointerdown outside closes the popover; inside and the quick button do not', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    const pointerdown = globalThis.document.listeners.pointerdown || [];
+    assert.equal(pointerdown.length, 1, '打开浮层注册 pointerdown');
+    pointerdown[0].handler({ target: mod.els.popover.status });
+    assert.equal(mod.els.popover.root.hidden, false, '点击浮层内部不关闭');
+    pointerdown[0].handler({ target: mod.els.quick });
+    assert.equal(mod.els.popover.root.hidden, false, '点击快捷按钮由 click 处理，pointerdown 不抢关');
+    pointerdown[0].handler({ target: mod.els.panel });
+    assert.equal(mod.els.popover.root.hidden, true, '点击外部关闭浮层');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后移除 pointerdown 监听');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后移除 keydown 监听');
+    mod.stopStatusRefresh();
+});
+
+test('the popover full-panel button closes the popover and opens the panel refresh', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    const beforeStatus = statusCalls;
+    const root = mod.els.popover.root;
+    const foot = root.children[root.children.length - 1];
+    const panelButton = foot.children.find((child) => child.textContent === '完整面板');
+    assert.ok(panelButton, '悬浮窗有完整面板按钮');
+    panelButton.click();
+    await settle();
+    assert.equal(mod.els.popover.root.hidden, true, '点击完整面板关闭悬浮窗');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+    assert.ok(statusCalls > beforeStatus, '完整面板打开触发状态刷新');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后清理 keydown 监听');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后清理 pointerdown 监听');
+    mod.stopStatusRefresh();
+});
+
+test('closing the popover with its close button returns focus to the quick button', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    let focused = false;
+    const originalFocus = mod.els.quick.focus;
+    mod.els.quick.focus = () => { focused = true; };
+    try {
+        mod.els.popover.close.click();
+        assert.equal(mod.els.popover.root.hidden, true, '关闭按钮收起浮层');
+        assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+        assert.equal(focused, true, '关闭后焦点回到快捷按钮');
+        assert.equal((windowListeners.keydown || []).length, 0);
+        assert.equal((globalThis.document.listeners.pointerdown || []).length, 0);
+    } finally {
+        mod.els.quick.focus = originalFocus;
+        mod.stopStatusRefresh();
+    }
+});
+
 test('popover Escape handling is capture-phase on window and cleaned up on close', async () => {
     resetAll();
-    mod.closePopover(false);
     if (mod.modelDialog.open) mod.modelDialog.close();
     mod.openPopover();
     await settle();
@@ -3355,6 +3603,22 @@ test('popover Escape handling is capture-phase on window and cleaned up on close
     assert.equal(pointerdown.length, 1, '打开浮层注册一个 document pointerdown 监听');
     assert.equal(pointerdown[0].capture, true, 'pointerdown 用捕获阶段以处理点外部');
     assert.equal((windowListeners.resize || []).length, 1, '打开浮层注册 resize 监听');
+
+    // 确认弹窗打开时 Escape 必须留给弹窗，不能顺手关掉浮层。
+    mod.modelDialog.showModal();
+    let preventedWhileDialog = false;
+    let stoppedWhileDialog = false;
+    keydown[0].handler({
+        key: 'Escape',
+        preventDefault() { preventedWhileDialog = true; },
+        stopPropagation() { stoppedWhileDialog = true; },
+    });
+    assert.equal(mod.els.popover.root.hidden, false, '弹窗打开时 Escape 不关闭浮层');
+    assert.equal(preventedWhileDialog, false, '弹窗打开时不拦截 Escape 默认行为');
+    assert.equal(stoppedWhileDialog, false, '弹窗打开时不吞掉 Escape');
+    assert.equal((windowListeners.keydown || []).length, 1, '监听保持注册');
+    mod.modelDialog.close();
+
     let prevented = false;
     let stopped = false;
     keydown[0].handler({
