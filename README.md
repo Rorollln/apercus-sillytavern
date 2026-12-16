@@ -23,6 +23,8 @@
 
 不要把 `GET /status` 的 200 理解为登录成功：`connected` 恒为 `false`，三个协议面均为 `false`。「已授权」与「已连接」分层——已连接只在酒馆报告连接成功后显示。
 
+输入栏左侧的 Apercus 快捷按钮打开右下角悬浮窗：可直接选择模型（仍需确认弹窗）并查看当前剩余额度；「完整面板」仍进入扩展设置里的完整面板。
+
 ### 插件路由（挂载在 `/api/plugins/apercus-gateway`）
 
 `GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
