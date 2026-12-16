@@ -64,6 +64,9 @@ const state = {
     balanceError: null,
     keysPending: false,
     modelsPending: false,
+    // 浮层「刷新」的整个操作（/status → 查询面）在途：期间锁定浮层模型下拉并
+    // 把确认视为 pending，避免 /status 等待窗口内提交随后可能被新目录移除的模型。
+    popoverRefreshPending: false,
     balancePending: false,
     contextMeter: { used: null, max: null },
     wasAuthorized: false,
@@ -746,7 +749,8 @@ function syncPopoverModels() {
         }
     }
     if (target.value !== source.value) target.value = source.value;
-    if (target.disabled !== source.disabled) target.disabled = source.disabled;
+    const locked = source.disabled || state.popoverRefreshPending;
+    if (target.disabled !== locked) target.disabled = locked;
     els.popover.modelsNote.textContent = els.modelsNote.textContent;
     els.popover.modelsNote.className = els.modelsNote.className;
 }
@@ -759,13 +763,18 @@ function syncPopoverQuota() {
 }
 
 async function refreshPopover() {
-    if (!els || !els.popover || els.popover.refresh.disabled) return;
+    if (!els || !els.popover || state.popoverRefreshPending || els.popover.refresh.disabled) return;
+    state.popoverRefreshPending = true;
     els.popover.refresh.disabled = true;
+    // 立即锁定下拉：/status 等待期间也不得选中随后可能被新目录移除的模型。
+    syncPopoverModels();
     try {
         await refreshStatus();
         await Promise.all([refreshModels(), refreshBalance(), refreshAccountSummary()]);
     } finally {
+        state.popoverRefreshPending = false;
         els.popover.refresh.disabled = false;
+        syncPopoverModels();
     }
 }
 
@@ -884,8 +893,11 @@ function buildModelDialog() {
 }
 
 function modelCatalogStatus(name) {
-    if (state.modelsPending) return 'pending';
-    const item = state.models && state.models.items.find((entry) => entry.name === name);
+    // 未授权优先：登录状态已变化时直接拒绝，不提示“等待目录刷新”。
+    if (!L.isAuthorized(state.status)) return 'auth';
+    if (state.modelsPending || state.popoverRefreshPending) return 'pending';
+    if (!state.models) return 'error';
+    const item = state.models.items.find((entry) => entry.name === name);
     return item && L.isModelSelectable(item, true) ? 'ok' : 'unavailable';
 }
 
@@ -1137,7 +1149,13 @@ function rejectUnavailableModelSelection(applySeq, status) {
     if (status === 'pending') {
         agToast('warning', '模型目录正在刷新，请等待刷新完成后再确认。');
     } else {
-        agToast('warning', '模型已不在当前目录或不可接入，请重新选择。');
+        if (status === 'error') {
+            agToast('warning', '模型目录暂不可用，请刷新模型目录后重试。');
+        } else if (status === 'auth') {
+            agToast('warning', '登录状态已变化，请重新连接后再选择模型。');
+        } else {
+            agToast('warning', '模型已不在当前目录或不可接入，请重新选择。');
+        }
         if (stillCurrent && modelDialog && modelDialog.open) modelDialog.close();
     }
     renderModels();
@@ -1273,6 +1291,14 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
                 agToast('warning', restored.ok
                     ? '模型目录正在刷新，已恢复原 Custom 设置，未写入凭据；请等待刷新完成后重试。'
                     : '模型目录正在刷新：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else if (latestCatalogStatus === 'error') {
+                agToast('warning', restored.ok
+                    ? '模型目录暂不可用，已恢复原 Custom 设置，未写入凭据；请刷新模型目录后重试。'
+                    : '模型目录暂不可用：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else if (latestCatalogStatus === 'auth') {
+                agToast('warning', restored.ok
+                    ? '登录状态已变化，已恢复原 Custom 设置，未写入凭据；请重新连接后再试。'
+                    : '登录状态已变化：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
             } else {
                 agToast('warning', restored.ok
                     ? '模型已不在当前目录或不可接入，已恢复原 Custom 设置，未写入凭据。'
@@ -2506,7 +2532,7 @@ function renderModelsPanel() {
     }
 
     if (state.models.items.length === 0) {
-        select.append(modelPlaceholder('模型目录为空'));
+        select.append(modelPlaceholder(loading ? '正在读取模型目录…' : '模型目录为空'));
         return;
     }
 
