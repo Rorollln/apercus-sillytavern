@@ -46,7 +46,7 @@ async function call(handler, req) {
 
 function makeGateway(overrides) {
     const options = overrides || {};
-    const calls = { me: [], keys: [], models: [], balance: [], meKey: [] };
+    const calls = { me: [], keys: [], models: [], balance: [], modelHealth: [], meKey: [] };
     const unauthorized = () => {
         const error = new Error('unauthorized');
         error.unauthorized = true;
@@ -96,6 +96,20 @@ function makeGateway(overrides) {
                     observed_at: '2026-11-23T00:00:00Z',
                     penalty_input_threshold: '1000',
                     penalty_multiplier: '1000',
+                };
+            },
+            async fetchModelHealth(credential) {
+                calls.modelHealth.push(credential);
+                if (options.modelHealthUnauthorized) throw unauthorized();
+                return {
+                    items: [{
+                        name: 'model-a',
+                        success_rate: '0.98',
+                        sample_count: 12,
+                        ttft_ms_p50: 850,
+                        tps_p50: 42.5,
+                        last_observed_at: '2026-12-15T10:30:00Z',
+                    }],
                 };
             },
         },
@@ -275,6 +289,69 @@ test('query 401 clears the local login, reports invalid on /status, and stops la
     assert.equal(h.gateway.calls.keys.length, 0);
 });
 
+test('GET /model-health: success carries auth_generation and 401 clears the local login', async () => {
+    const h = buildCore();
+    const record = makeAuthRecord();
+    record.authGeneration = 'gen-health-1';
+    h.store.set('/u/alice', record);
+    const ok = await call(h.core.handlers.modelHealth, getReq('/model-health'));
+    assert.equal(ok.statusCode, 200);
+    assert.deepEqual(ok.json(), {
+        items: [{
+            name: 'model-a',
+            success_rate: '0.98',
+            sample_count: 12,
+            ttft_ms_p50: 850,
+            tps_p50: 42.5,
+            last_observed_at: '2026-12-15T10:30:00Z',
+        }],
+        auth_generation: 'gen-health-1',
+    });
+    assert.deepEqual(h.gateway.calls.modelHealth, [LOGIN_CREDENTIAL]);
+    assertNoStore(ok);
+
+    const expired = buildCore({ gateway: makeGateway({ modelHealthUnauthorized: true }) });
+    expired.store.set('/u/alice', makeAuthRecord());
+    const result = await call(expired.core.handlers.modelHealth, getReq('/model-health'));
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.json().error.code, 'not_connected');
+    assert.equal(result.json().error.message, MESSAGES.loginInvalid);
+    assert.equal(expired.writes.clear, 1);
+    assert.equal(expired.store.has('/u/alice'), false);
+});
+
+test('GET /model-health: a stale 401 credential mismatch does not clear the newer login', async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const gateway = makeGateway();
+    gateway.client.fetchModelHealth = async () => {
+        await gate;
+        const error = new Error('unauthorized');
+        error.unauthorized = true;
+        throw error;
+    };
+    const h = buildCore({ gateway });
+    h.store.set('/u/alice', makeAuthRecord({
+        loginCredential: 'old-credential',
+        key: 'old-key',
+    }));
+    const pending = call(h.core.handlers.modelHealth, getReq('/model-health'));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // 慢 401 返回前已重新连接：当前信封是新凭据，旧 401 不得清它。
+    h.store.set('/u/alice', makeAuthRecord({
+        loginCredential: 'new-credential',
+        key: 'new-key',
+    }));
+    release();
+    const result = await pending;
+    assert.equal(result.statusCode, 409);
+    assert.equal(result.json().error.code, 'not_connected');
+    assert.equal(result.json().error.message, MESSAGES.loginInvalid);
+    assert.equal(h.writes.clear, 0);
+    assert.equal(h.store.get('/u/alice').loginCredential, 'new-credential');
+});
+
 test('query 401 whose local clear fails still reports invalid and never re-authorizes (S5)', async () => {
     const h = buildCore({
         gateway: makeGateway({ modelsUnauthorized: true }),
@@ -311,6 +388,9 @@ test('query surface is limited by both login credential and user root (429 rate_
     // 同 root 的另一个查询也受限（root 桶），窗口过后恢复。
     const other = await call(h.core.handlers.balance, getReq('/balance'));
     assert.equal(other.statusCode, 429);
+    const health = await call(h.core.handlers.modelHealth, getReq('/model-health'));
+    assert.equal(health.statusCode, 429);
+    assert.equal(health.json().error.code, 'rate_limited');
     h.tick(61 * 1000);
     const after = await call(h.core.handlers.keys, getReq('/keys'));
     assert.equal(after.statusCode, 200);

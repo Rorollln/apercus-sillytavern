@@ -212,6 +212,55 @@
     max-width: 100%;
 }
 
+/* 模型表现：纯文字明细，没有健康灯、状态点或分桶图。 */
+.ag-model-health {
+    min-width: 0;
+    margin-top: 4px;
+}
+
+.ag-model-health-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 4px 0;
+    cursor: pointer;
+    font-size: 0.86em;
+}
+
+.ag-model-health-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.ag-model-health-refresh {
+    flex: none;
+    width: auto;
+    max-width: 100%;
+    padding: 2px 8px;
+    white-space: nowrap;
+    font-size: 0.9em;
+}
+
+.ag-model-health-rows {
+    padding-top: 4px;
+}
+
+.ag-model-health-row {
+    min-width: 0;
+    padding: 3px 0;
+    border-bottom: 1px dotted var(--SmartThemeBorderColor, rgba(127, 127, 127, 0.25));
+    font-size: 0.82em;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.ag-model-health-footnote {
+    margin-top: 4px;
+    opacity: 0.75;
+}
+
 .ag-balance-row {
     display: flex;
     flex-wrap: wrap;

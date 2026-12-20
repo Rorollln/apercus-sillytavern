@@ -442,6 +442,49 @@ function createMockGateway(options = {}) {
                     observed_at: now,
                 });
             }
+            if (req.method === 'GET' && pathName === '/api/plugin/me/model-health') {
+                const observed = new Date().toISOString();
+                return sendJson(res, 200, {
+                    items: [
+                        {
+                            name: 'deepseek-v4.1-flash',
+                            success_rate: '0.98',
+                            sample_count: 420,
+                            ttft_ms_p50: 850,
+                            tps_p50: 42.5,
+                            last_observed_at: observed,
+                            protocol_faces: ['chat'],
+                            status: 'healthy',
+                            window_seconds: 86400,
+                            success_buckets: [],
+                        },
+                        {
+                            name: 'mock-chat-a',
+                            success_rate: null,
+                            sample_count: 0,
+                            ttft_ms_p50: null,
+                            tps_p50: null,
+                            last_observed_at: null,
+                            protocol_faces: ['chat'],
+                            status: 'unknown',
+                            window_seconds: 86400,
+                            success_buckets: [],
+                        },
+                        {
+                            name: 'mock-chat-b',
+                            success_rate: '1.00',
+                            sample_count: 12,
+                            ttft_ms_p50: 1200,
+                            tps_p50: 30,
+                            last_observed_at: observed,
+                            protocol_faces: ['chat'],
+                            status: 'healthy',
+                            window_seconds: 86400,
+                            success_buckets: [],
+                        },
+                    ],
+                });
+            }
             if (req.method === 'GET' && pathName === '/api/plugin/me/usage') {
                 return sendJson(res, 200, { usage: [] });
             }

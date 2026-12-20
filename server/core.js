@@ -1585,6 +1585,13 @@ function createCore(deps) {
         (result) => result,
     );
 
+    // GET /model-health：模型表现六键投影（gateway-client 已严格校验并丢弃
+    // 网关多余字段）；响应由 makeQueryHandler 自动附可选 auth_generation。
+    const modelHealthHandler = makeQueryHandler(
+        (credential) => gatewayClient.fetchModelHealth(credential),
+        (result) => result,
+    );
+
     // GET /account-summary：十三键账户摘要 + 本次读取所用的代际。
     //
     // 这个处理器不能用 makeQueryHandler：它要保证「复核通过 → 发送响应」之间
@@ -3076,6 +3083,7 @@ function createCore(deps) {
         models: modelsHandler,
         balance: balanceHandler,
         accountSummary: accountSummaryHandler,
+        modelHealth: modelHealthHandler,
         login: loginHandler,
         plan: planHandler,
         applyModel: applyModelHandler,
@@ -3094,6 +3102,7 @@ function createCore(deps) {
         router.get('/models', handlers.models);
         router.get('/balance', handlers.balance);
         router.get('/account-summary', handlers.accountSummary);
+        router.get('/model-health', handlers.modelHealth);
         router.post('/login', handlers.login);
         router.post('/plan', handlers.plan);
         router.post('/apply-model', handlers.applyModel);
