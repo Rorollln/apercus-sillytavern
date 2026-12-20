@@ -43,7 +43,9 @@ import * as L from './logic.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
-const PLAN_TIMEOUT_MS = 30000;
+// 服务端单次上游上限 30s 且超时后重试一次；浏览器端取 65s 覆盖最坏
+// 60s，否则 UI 先 abort，服务端重试结果到不了页面。正常一次约 20–30s。
+const PLAN_TIMEOUT_MS = 65000;
 // 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
 // 打开后由 positionPopover 写内联样式覆盖。
 const POPOVER_EDGE_GAP_PX = 8;

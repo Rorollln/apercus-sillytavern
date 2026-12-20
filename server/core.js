@@ -43,7 +43,9 @@ const PLAN_PROMPT_MAX = 32768;
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
 
-const DEFAULT_PLAN_TIMEOUT_MS = 12000;
+// 真实数据面一次分节规划常见 15–20s（含冷连接），12s 会在调用一/调用二
+// 反复触发 upstream_timeout；单次上限取 30s，仍保留重试一次。
+const DEFAULT_PLAN_TIMEOUT_MS = 30000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
