@@ -12,8 +12,8 @@
 |---|---|---|---|
 | P1 契约设计 | `docs/model-health-contract` | `docs/api/api.md` v0.3 头部 + `model-health-0` 设计稿摘要；changelog v0.3；设计稿与执行计划 | 设计稿（P1 历史基线） |
 | P1.5 契约转正 | 独立 docs PR（P1 合入后基于最新 `upstream/main`） | 仅 `docs/api/api.md` v0.4 与 `api-changelog.md` v0.4，把设计稿转正为 `plugin-2.5` 并登记计数与行为清单 | 独立 docs PR（转正为 v0.4 `plugin-2.5`）；不与 P1/实现混入 |
-| P2 服务端 | `feat/model-health`（P1.5 合入后基于 `upstream/main`） | `gateway-client.js` 严格投影、`core.js` handler/路由、mock、测试 | 待实现 |
-| P3 UI | 同 P2 | `logic.mjs` `modelHealthView`、`index.js` 下拉后缀/折叠块/刷新/原地改字/代际清理、`style.css`、测试 | 待实现 |
+| P2 服务端 | `feat/model-health`（P1.5 合入后基于 `upstream/main`） | `gateway-client.js` 严格投影、`core.js` handler/路由、mock、测试 | 已实现（PR #13）；隔离 mock 冒烟见 README「本地 mock 联调」；真实网关验收因网关端点尚未挂载而阻塞 |
+| P3 UI | 同 P2 | `logic.mjs` `modelHealthView`、`index.js` 下拉后缀/折叠块/刷新/原地改字/代际清理、`style.css`、测试 | 已实现（PR #13）；隔离 mock 冒烟见 README「本地 mock 联调」；真实网关验收因网关端点尚未挂载而阻塞 |
 
 顺序：P1 合入 → P1.5 独立 docs PR 合入 → P2+P3 同一个实现 PR。**不要混 docs 契约变更与实现进同一个 PR**（`AGENTS.md`：契约变更走独立 docs PR，合入后再改实现与测试）；P1.5 把 `model-health-0` 转正为正式路由节并登记计数，实现 PR 只改代码/测试/mock 与非契约说明文档。
 
