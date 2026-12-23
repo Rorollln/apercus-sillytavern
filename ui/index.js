@@ -10,8 +10,8 @@
  *
  * Current boundary:
  * - Reads: /api/plugins/apercus-gateway status, connect/status, keys, models,
- *   balance. Keys/models/balance are query-surface passthroughs (the login
- *   credential stays server-side).
+ *   model-health and balance. Query-surface passthroughs keep the login
+ *   credential server-side.
  * - B1 v3 connect: POST /connect returns only {status, authorize_url}; the
  *   browser opens the whitelisted gateway authorize page and polls
  *   GET /connect/status every 5s. Authorized is not connected; the tavern
@@ -43,7 +43,9 @@ import * as L from './logic.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
-const PLAN_TIMEOUT_MS = 30000;
+// 服务端单次上游上限 30s 且超时后重试一次；浏览器端取 65s 覆盖最坏
+// 60s，否则 UI 先 abort，服务端重试结果到不了页面。正常一次约 20–30s。
+const PLAN_TIMEOUT_MS = 65000;
 // 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
 // 打开后由 positionPopover 写内联样式覆盖。
 const POPOVER_EDGE_GAP_PX = 8;
@@ -60,10 +62,13 @@ const state = {
     keysError: null,
     models: null,
     modelsError: null,
+    modelHealth: null,
+    modelHealthError: null,
     balance: null,
     balanceError: null,
     keysPending: false,
     modelsPending: false,
+    modelHealthPending: false,
     // 浮层「刷新」的整个操作（/status → 查询面）在途：期间锁定浮层模型下拉并
     // 把确认视为 pending，避免 /status 等待窗口内提交随后可能被新目录移除的模型。
     popoverRefreshPending: false,
@@ -101,7 +106,7 @@ const state = {
     settingsSaveUncertain: false,
     // H4：最近一次 authorized 观察到的账号标识（服务端 /status 的 username；
     // 不含登录凭据）与连接世代计数。username 变化或重新进入授权态时世代 +1，
-    // 清空 keys/models/balance/上下文缓存并重新拉取；旧世代在途响应丢弃。
+    // 清空 keys/models/balance/模型表现/上下文缓存并重新拉取；旧世代在途响应丢弃。
     authIdentity: null,
     authGeneration: 0,
     // 账户摘要（v1.79）：summary 只在代际三路全等时才渲染；summaryGeneration
@@ -333,6 +338,33 @@ function buildPanel() {
     modelsSelect.addEventListener('change', () => onModelSelectChange(modelsSelect));
     const modelsNote = h('p', 'ag-note', '登录后可用。');
 
+    // 模型表现：默认折叠；收起时只显示条目数和一个独立刷新按钮。刷新不能
+    // 冒泡成原生 details 的展开/收起，也不能连带再请求一次模型目录。
+    const modelHealthDetails = document.createElement('details');
+    modelHealthDetails.className = 'ag-model-health';
+    modelHealthDetails.id = 'apercus_gateway_model_health';
+    modelHealthDetails.open = false;
+    modelHealthDetails.hidden = true;
+    const modelHealthSummary = document.createElement('summary');
+    modelHealthSummary.className = 'ag-model-health-summary';
+    const modelHealthTitle = h('span', 'ag-model-health-title', '模型表现（0）');
+    const modelHealthRefresh = h('button', 'menu_button ag-model-health-refresh', '刷新');
+    modelHealthRefresh.type = 'button';
+    modelHealthRefresh.disabled = true;
+    modelHealthRefresh.setAttribute('aria-label', '刷新模型表现');
+    modelHealthRefresh.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void refreshModelHealth();
+    });
+    modelHealthSummary.append(modelHealthTitle, modelHealthRefresh);
+    const modelHealthRows = h('div', 'ag-list ag-model-health-rows');
+    // ponytail: 网关契约当前固定 24h；契约若改成可变窗口，再透传
+    // window_seconds，避免两端文案长期分叉。
+    const modelHealthFootnote = h('p', 'ag-note ag-model-health-footnote',
+        '全站近 24 小时的观测，不代表下一次调用。');
+    modelHealthDetails.append(modelHealthSummary, modelHealthRows, modelHealthFootnote);
+
     // 额度区：收起时只给「当前剩余额度」一个数，展开后才露出明细。摘要优先
     // （通行证是账权权威）；旧钱包快照在摘要可用时整组隐藏，避免两套数字并排。
     const quotaTitle = h('h5', 'ag-section-title', '额度');
@@ -396,6 +428,7 @@ function buildPanel() {
         modelsTitle,
         modelsNote,
         modelsList,
+        modelHealthDetails,
         quotaTitle,
         quotaDetails,
         meterTitle,
@@ -477,6 +510,10 @@ function buildPanel() {
         modelsList,
         modelsSelect,
         modelsReapply,
+        modelHealthDetails,
+        modelHealthTitle,
+        modelHealthRefresh,
+        modelHealthRows,
         quotaDetails,
         quotaPreviewLabel,
         quotaPreviewValue,
@@ -1533,6 +1570,8 @@ function clearAuthorizedCaches() {
     state.keysError = null;
     state.models = null;
     state.modelsError = null;
+    state.modelHealth = null;
+    state.modelHealthError = null;
     state.balance = null;
     state.balanceError = null;
     state.contextMeter = { used: null, max: null };
@@ -1546,6 +1585,7 @@ function clearAuthorizedCaches() {
     // 旧世代请求的 pending 标记一并复位；旧响应返回时会因世代不符被丢弃。
     state.keysPending = false;
     state.modelsPending = false;
+    state.modelHealthPending = false;
     state.balancePending = false;
     state.summaryPending = false;
 }
@@ -1796,8 +1836,11 @@ function renderStatusPanel() {
         state.keysError = null;
         state.models = null;
         state.modelsError = null;
+        state.modelHealth = null;
+        state.modelHealthError = null;
         state.keysPending = false;
         state.modelsPending = false;
+        state.modelHealthPending = false;
         state.balancePending = false;
         state.summaryPending = false;
         // 代际变了（含变空）＝绑定已重新确认：冲突标记随绑定数据一起作废。
@@ -1900,6 +1943,9 @@ function setQueryButtonsDisabled(disabled) {
     if (!els) return;
     els.keysButton.disabled = disabled || state.keysPending;
     els.modelsButton.disabled = disabled || state.modelsPending;
+    if (els.modelHealthRefresh) {
+        els.modelHealthRefresh.disabled = disabled || state.modelHealthPending || !modelHealthVisible();
+    }
     els.balanceButton.disabled = disabled || state.balancePending;
     if (els.summaryBlock) {
         // 摘要没有独立按钮（随展开与身份变化自动取），这里只保持一致性。
@@ -2419,6 +2465,136 @@ function renderKeys() {
     }
 }
 
+function modelHealthVisible() {
+    return L.isAuthorized(state.status) && !state.modelsError && !!state.models
+        && Array.isArray(state.models.items) && state.models.items.length > 0;
+}
+
+function modelOptionLabel(item, currentModel) {
+    const current = currentModel === item.name;
+    const selectable = L.isModelSelectable(item, true);
+    const annotations = [];
+    if (current) annotations.push('当前模型');
+    else if (!selectable) annotations.push('未适配协议面');
+    if (state.modelHealth) {
+        const health = state.modelHealth.items.find((entry) => entry.name === item.name);
+        annotations.push(health ? health.successRate : '未知');
+    }
+    return annotations.length > 0 ? `${item.name}（${annotations.join(' · ')}）` : item.name;
+}
+
+function updateModelOptionLabels(select, currentModel) {
+    if (!select) return;
+    for (const option of select.children) {
+        if (!option.value) continue;
+        const item = state.models.items.find((entry) => entry.name === option.value);
+        if (item) option.textContent = modelOptionLabel(item, currentModel);
+    }
+}
+
+function syncModelOptionLabels() {
+    if (!els || !modelHealthVisible()) return;
+    const settings = freshChatSettings();
+    const currentModel = settings && typeof settings.custom_model === 'string' ? settings.custom_model : null;
+    updateModelOptionLabels(els.modelsSelect, currentModel);
+    // 悬浮窗也先原地改字，避免 syncPopoverModels 因标签签名变化重建选项，
+    // 把用户正展开的原生下拉关掉；结构确有变化时 syncPopoverModels 仍会重建。
+    if (els.popover) updateModelOptionLabels(els.popover.modelSelect, currentModel);
+    syncPopoverModels();
+}
+
+function modelHealthRowText(row) {
+    const firstByte = row.ttftMsP50 === '—' ? '—' : `${row.ttftMsP50} ms`;
+    const throughput = row.tpsP50 === '—' ? '—' : `${row.tpsP50} tok/s`;
+    return `${row.name} · 成功率 ${row.successRate} · 样本 ${row.sampleCount}`
+        + ` · 首字 P50 ${firstByte} · 速度 P50 ${throughput} · 最近观测 ${row.lastObservedAt}`;
+}
+
+function renderModelHealthBlock() {
+    if (!els || !els.modelHealthDetails) return;
+    const visible = modelHealthVisible();
+    els.modelHealthDetails.hidden = !visible;
+    els.modelHealthRefresh.disabled = !visible || state.modelHealthPending;
+    clear(els.modelHealthRows);
+    const count = state.modelHealth ? state.modelHealth.items.length : 0;
+    els.modelHealthTitle.textContent = `模型表现（${count}）`;
+    if (!visible) return;
+    // 刷新在途时优先显示加载提示：上一轮失败的文案不能盖住在途重试。
+    if (state.modelHealthError && !state.modelHealthPending) {
+        els.modelHealthRows.append(h('p', 'ag-empty', '表现数据暂不可用。'));
+        return;
+    }
+    if (!state.modelHealth) {
+        els.modelHealthRows.append(h('p', 'ag-empty',
+            state.modelHealthPending ? '正在读取模型表现…' : '尚未加载模型表现。'));
+        return;
+    }
+    if (state.modelHealth.items.length === 0) {
+        els.modelHealthRows.append(h('p', 'ag-empty', '暂无模型表现数据。'));
+        return;
+    }
+    for (const row of state.modelHealth.items) {
+        els.modelHealthRows.append(h('div', 'ag-model-health-row', modelHealthRowText(row)));
+    }
+}
+
+function syncModelHealthView() {
+    // 健康响应先到时 models 仍可能为空：此时只保留缓存，不提前展示。之后
+    // renderModels 会用同一份缓存构建选项标签与明细，不需要合并两次响应。
+    syncModelOptionLabels();
+    renderModelHealthBlock();
+}
+
+async function refreshModelHealth() {
+    if (!els || state.modelHealthPending) return;
+    if (!L.isAuthorized(state.status)) {
+        renderModelHealthBlock();
+        return;
+    }
+    state.modelHealthPending = true;
+    syncModelHealthView();
+    const generation = state.authGeneration;
+    const result = await request('/model-health');
+    if (generation !== state.authGeneration) return;
+    state.modelHealthPending = false;
+
+    if (!result.ok) {
+        state.modelHealth = null;
+        if (isLoginInvalidResult(result)) {
+            state.modelHealthError = '登录已失效';
+            syncModelHealthView();
+            reportLoginInvalid((message) => { els.modelsNote.textContent = message; });
+            return;
+        }
+        state.modelHealthError = describeError(result, '模型表现请求失败');
+        syncModelHealthView();
+        return;
+    }
+    if (!result.json) {
+        state.modelHealth = null;
+        state.modelHealthError = '模型表现响应不是 JSON';
+        syncModelHealthView();
+        return;
+    }
+    if (queryGenerationStale(result.json)) {
+        state.modelHealth = null;
+        state.modelHealthError = null;
+        syncModelHealthView();
+        void refreshStatus();
+        return;
+    }
+    const parsed = L.modelHealthView(result.json);
+    if (!parsed.ok) {
+        state.modelHealth = null;
+        state.modelHealthError = `模型表现响应不符合契约（${parsed.reason}）`;
+        syncModelHealthView();
+        return;
+    }
+    state.modelHealth = parsed.value;
+    state.modelHealthError = null;
+    syncModelHealthView();
+}
+
 async function refreshModels() {
     if (!els || state.modelsPending) return;
     // 目录刷新期间连同下拉一起禁用「重新接入」：旧目录里的模型可能已不在新
@@ -2441,6 +2617,8 @@ async function refreshModels() {
         els.popover.modelsNote.className = 'ag-note';
     }
     els.modelsNote.textContent = '正在读取模型目录…';
+    // 目录与表现并行取数；健康按钮自身防抖，手动刷新目录也只开一条健康请求。
+    void refreshModelHealth();
     const generation = state.authGeneration;
     const result = await request('/models');
     if (generation !== state.authGeneration) return;
@@ -2491,6 +2669,8 @@ function renderModels() {
 
 function renderModelsPanel() {
     if (!els) return;
+    // 目录成功、失败、置空、未授权、空目录都走这一个可见性入口。
+    renderModelHealthBlock();
     const select = els.modelsSelect;
     select.disabled = true;
     if (els.modelsReapply) els.modelsReapply.disabled = true;
@@ -2540,14 +2720,10 @@ function renderModelsPanel() {
     const currentModel = settings && typeof settings.custom_model === 'string' ? settings.custom_model : null;
     let currentInCatalog = false;
     for (const item of state.models.items) {
-        const selectable = L.isModelSelectable(item, true);
         const current = currentModel === item.name;
-        const label = current
-            ? `${item.name}（当前模型）`
-            : selectable ? item.name : `${item.name}（未适配协议面）`;
-        const option = h('option', '', label);
+        const option = h('option', '', modelOptionLabel(item, currentModel));
         option.value = item.name;
-        option.disabled = !selectable;
+        option.disabled = !L.isModelSelectable(item, true);
         if (current) currentInCatalog = true;
         select.append(option);
     }

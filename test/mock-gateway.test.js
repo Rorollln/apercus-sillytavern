@@ -115,6 +115,14 @@ test('mock: query face accepts the delivered credential and projects contract sh
     assert.equal(typeof balance.payload.penalty_input_threshold, 'string');
     assert.equal(typeof balance.payload.penalty_multiplier, 'string');
 
+    const modelHealth = await jsonCall(base, '/api/plugin/me/model-health', {
+        headers: { authorization: `Bearer ${credential}` },
+    });
+    assert.equal(modelHealth.status, 200);
+    assert.ok(Array.isArray(modelHealth.payload.items));
+    assert.ok(modelHealth.payload.items.some((item) => item.success_rate === null
+        && item.ttft_ms_p50 === null && item.tps_p50 === null));
+
     const meKey = await jsonCall(base, '/api/plugin/me/key', {
         headers: { authorization: `Bearer ${credential}` },
     });

@@ -13,6 +13,7 @@
 | 网关连接（v3） | 已授权（本地实机） | 2026-12-06 本地 1.19.1 实例完成通行证登录、门户批准、凭据领取与模型接入；ST API 连接检查为“有效的”。C1 冻结与生产门控不受影响 |
 | Key 列表 / 退出登录 | 查询面已打通 | `GET /keys` 实测返回 1 把脱敏 key；`POST /logout` 幂等（未在本地实机触发退出） |
 | 模型选择 | 已接入（本地实机） | `GET /models` 实测 9 个模型；确认后写 `custom_url`/`custom_model`，`deepseek-v4.1-flash` 已接入 Custom 源（切源需确认） |
+| 模型表现 | 已实现（隔离 SillyTavern 1.19.1 + mock 冒烟；真实网关验收阻塞） | `GET /model-health` 按网关 v1.94 契约接入；其运行时实现仍待 APE-146 实现批挂载。严格校验并只投影六个模型表现字段，选项显示成功率，折叠区展示样本数/P50/最近观测；只随模型刷新或手动刷新取数，不做周期轮询 |
 | 余额 / 阈值 | 查询面已打通 | `GET /balance` 按 v1.63+ `weekly_quota*` 字段与 v1.65+ 的 `wallet_source=pass` / `wallet_stale` 语义解析；`wallet_stale=true` 时该面只提供生效周额度档位（`weekly_quota`，与门户 `effective_benefits.weekly_quota` 同源）与门户账单入口，H/K 正常展示，不推算剩余、不显示 0；该明细仅在账户摘要不可用时作为降级展示 |
 | 账户摘要 | 已实现（本地联调） | `GET /account-summary` 读网关 v1.79 十三键（微度整数，六位小数展示），金额与门户同源；403/503 各自降级文案，失败不显示 0。面板为折叠区：收起只显示 `total_remaining`（当前剩余），展开显示付费余额/欠额/套餐/到期/门户入口，总剩余不在明细中重复；摘要可用时旧钱包明细整组隐藏。**跨账号防护**：摘要按「绑定代际」配对，代际三路（响应 / `/status` / 发起时）全等才渲染，同名账号重绑后旧余额不会挂在新绑定下；代际随绑定落盘，重启不失效 |
 | 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。生成时预设摘要与条目内容会发送到 `api.apercus.ai`（脱敏非穷尽，不是安全控制） |
@@ -27,7 +28,7 @@
 
 ### 插件路由（挂载在 `/api/plugins/apercus-gateway`）
 
-`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
+`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /model-health`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
 
 > 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）与 `POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；查询面对象响应附 `auth_generation`（服务端读取时所用绑定的代际，空值不外发；UI 与本标签 `/status` 确认值不一致即丢弃，防多标签换号后串号展示）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
 
@@ -85,7 +86,7 @@ enableServerPlugins: true
 服务端插件只访问两类编译期常量目标（两个 host），不接受请求方传入的 URL、Origin 或目标覆盖：
 
 - 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（防截断规划转发，Bearer 当前 key）
-- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
+- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
 
 目录、余额与规划请求只使用当前 SillyTavern 用户的服务器端连接，不回落到默认用户；未连接时返回 `409 not_connected`。浏览器不保存原始 key、不读取共享 key、不显示 `Authorization`；服务端只把连接契约取得的 key 与登录凭据写入两个专用 secret 命名空间（见下）。
 
@@ -157,6 +158,8 @@ npm run check
 `tools/mock-gateway/` 提供 v1.35 连接/查询/数据面的最小本地假网关，用于在**独立 SillyTavern 测试实例**里跑通真实 HTTP 链路（连接 → 授权页 → 批准 → 轮询领取 → key/模型/额度 → 模型接入 → B2 `/plan` → 退出登录）。使用方式见该目录 README。
 
 边界：mock 不是网关实现、不接收真实 key、不得用于生产或真实联调；`patch-test-instance.mjs` 只改部署副本并强制 loopback，仓库内固定 host 常量不变；测完用 `--restore` 恢复。补丁脚本写前会校验目标是插件部署目录（按 `package.json` name / `manifest.json` display_name 的 apercus 标识判定，误指 ST 根目录或别的扩展都会拒绝，不会覆盖宿主文件）、拒绝仍持有 `apercus_gateway` 真实信封的部署（扫 `<ST>/data` 下**每个** handle，`--data` 只追加不缩窄；`secrets.json` 读不了也拒绝，避免把读不到的活凭据指向 loopback）、并把原文件备份为 `*.mock-patch-backup`，`--restore` 优先写回原件。清单记录每个文件的来源（`created` / `backed-up`）；清单丢失或损坏而文件已不含生产常量时拒绝再次打补丁（否则会把 mock 内容当原件备份），恢复前要求每个文件都有有效条目且备份确为普通文件。mock 测试通过不等于真实网关验收。
+
+模型表现的隔离冒烟于 2026-12-16 在本地 SillyTavern 1.19.1 + loopback mock 完成：网页授权后同时取得模型目录与三条模型表现，选项显示成功率，折叠区展示样本数、P50、null 降级及 UTC 最近观测；展开/收起与刷新正常，手动健康刷新只新增一次 `/model-health`，不请求 `/models`。在浏览器请求层注入一次健康请求网络错误后，旧成功率会移除，原有目录与协议面标注保留，恢复请求后数据重新出现。正常退出来自 mock 测试账号，显示“已退出登录”，健康区隐藏，模型下拉恢复为“登录后可用”。该冒烟不是网关故障注入或真实网关验收；本地/服务端代际清理的自动化 fixture 覆盖与多标签真账号验收分开。另核对 Gateway main `c01e4463`：该插件健康端点仍在 APE-146 的 `contractDebt` 中，运行时尚未挂载。2026-12-16 匿名探测新路径为 404 `not_found`，既有 `/models` 为 401 `unauthorized`。真实网关和真实换绑验收因此暂时阻塞，需待网关实现交付后，在批准的验收环境复测并量取网关原始 `/api/plugin/me/model-health` 响应体大小。
 
 ## 版本与安全
 

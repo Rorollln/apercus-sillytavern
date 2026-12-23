@@ -34,6 +34,7 @@ let saveFail = false;
 let statusCalls = 0;
 let keysCalls = 0;
 let modelsCalls = 0;
+let modelHealthCalls = 0;
 let balanceCalls = 0;
 let summaryCalls = 0;
 let connectStatusCalls = 0;
@@ -110,7 +111,17 @@ function makeElement(tag) {
             this.listeners[type].push(handler);
         },
         removeEventListener() {},
-        click() { for (const handler of this.listeners.click || []) handler({ target: this }); },
+        click() {
+            const event = {
+                target: this,
+                defaultPrevented: false,
+                propagationStopped: false,
+                preventDefault() { this.defaultPrevented = true; },
+                stopPropagation() { this.propagationStopped = true; },
+            };
+            for (const handler of this.listeners.click || []) handler(event);
+            return event;
+        },
         querySelector() { return null; },
         scrollIntoView() {},
         focus() {},
@@ -265,6 +276,26 @@ function defaultQueryFixtures() {
                 { name: 'model-b', protocol_faces: ['responses'] },
             ],
         },
+        modelHealth: {
+            items: [
+                {
+                    name: 'model-a',
+                    success_rate: '0.98',
+                    sample_count: 42,
+                    ttft_ms_p50: 850,
+                    tps_p50: 42.5,
+                    last_observed_at: '2026-12-15T08:09:10Z',
+                },
+                {
+                    name: 'model-b',
+                    success_rate: null,
+                    sample_count: 0,
+                    ttft_ms_p50: null,
+                    tps_p50: null,
+                    last_observed_at: null,
+                },
+            ],
+        },
         balance: {
             permanent_balance: '1.000000',
             debt: '0.000000',
@@ -364,6 +395,23 @@ async function fetchImpl(url, options) {
             }
         }
         return jsonResponse(200, queryFixtures.models);
+    }
+    if (target === `${ROUTE}/model-health`) {
+        modelHealthCalls += 1;
+        fetchEvents.push('/model-health');
+        if (queryFixtures.modelHealthDeferred) {
+            const deferred = queryFixtures.modelHealthDeferred.shift();
+            if (deferred) {
+                await deferred.promise;
+                return jsonResponse(deferred.status || 200, deferred.value || queryFixtures.modelHealth);
+            }
+        }
+        if (queryFixtures.modelHealthError) {
+            return jsonError(queryFixtures.modelHealthError.status || 502,
+                queryFixtures.modelHealthError.code || 'upstream_unavailable',
+                queryFixtures.modelHealthError.message || '模型表现失败');
+        }
+        return jsonResponse(200, queryFixtures.modelHealth);
     }
     if (target === `${ROUTE}/balance`) {
         balanceCalls += 1;
@@ -514,7 +562,8 @@ async function loadUiModule() {
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
         + 'generateSections, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
-        + 'refreshKeys, refreshModels, refreshBalance, renderKeys, renderModels, renderBalance, '
+        + 'refreshKeys, refreshModels, refreshModelHealth, refreshBalance, renderKeys, renderModels, '
+        + 'renderModelHealthBlock, renderBalance, '
         + 'refreshAccountSummary, renderAccountSummary, describeSummaryError, '
         + 'statusRefreshIntervalMs, ensureStatusRefresh, '
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
@@ -571,6 +620,7 @@ function resetAll() {
     statusCalls = 0;
     keysCalls = 0;
     modelsCalls = 0;
+    modelHealthCalls = 0;
     balanceCalls = 0;
     summaryCalls = 0;
     connectStatusCalls = 0;
@@ -589,10 +639,18 @@ function resetAll() {
     delete queryFixtures.balanceDeferred;
     delete queryFixtures.statusDeferred;
     delete queryFixtures.connectStatusStatus;
+    // 每个用例都从与默认 fetch fixture 一致的授权态起步；直接调用查询函数
+    // 的用例不应继承上一条用例留下的 invalid / not_connected 状态。
+    mod.state.status = { ok: true, value: statusPayload() };
+    mod.state.statusError = null;
     mod.state.keys = null;
     mod.state.keysError = null;
     mod.state.models = null;
     mod.state.modelsError = null;
+    mod.state.modelHealth = null;
+    mod.state.modelHealthError = null;
+    mod.state.modelHealthPending = false;
+    mod.els.modelHealthDetails.open = false;
     mod.state.balance = null;
     mod.state.balanceError = null;
     mod.state.summary = null;
@@ -1315,6 +1373,278 @@ test('non-chat model options stay disabled and cannot open the confirm dialog', 
     assert.equal(applyCalls.length, 0);
 });
 
+test('model health renders option rates, nullable text rows and a collapsed block after the model list', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+
+    assert.equal(modelsCalls, 1);
+    assert.equal(modelHealthCalls, 1);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面 · 未知）');
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(mod.els.modelHealthDetails.open, false);
+    assert.equal(mod.els.modelHealthTitle.textContent, '模型表现（2）');
+    const modelListIndex = mod.els.panel.children.indexOf(mod.els.modelsList);
+    assert.ok(modelListIndex >= 0);
+    assert.equal(mod.els.panel.children[modelListIndex + 1], mod.els.modelHealthDetails);
+    assert.equal(mod.els.panel.children[modelListIndex + 2].textContent, '额度');
+    const rows = textOf(mod.els.modelHealthRows);
+    assert.ok(rows.includes('model-a · 成功率 98% · 样本 42 · 首字 P50 850 ms · 速度 P50 42.5 tok/s · 最近观测 12-15 08:09'));
+    assert.ok(rows.includes('model-b · 成功率 未知 · 样本 0 · 首字 P50 — · 速度 P50 — · 最近观测 —'));
+});
+
+test('health-first parallel loading caches without rendering until the catalog succeeds', async () => {
+    resetAll();
+    const modelsGate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: defaultQueryFixtures().models,
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+
+    assert.equal(modelsCalls, 1);
+    assert.equal(modelHealthCalls, 1);
+    assert.ok(mod.state.modelHealth, '健康响应先到，应进入缓存');
+    assert.equal(mod.state.models, null, '目录仍在途');
+    assert.equal(mod.els.modelHealthDetails.hidden, true, '目录未就绪时不得显示健康块');
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+
+    modelsGate.resolve();
+    await pending;
+    await settle();
+    assert.ok(mod.state.models);
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.ok(textOf(mod.els.modelHealthRows).includes('12-15 08:09'));
+});
+
+test('manual health refresh stays in place, updates labels and never refetches the catalog', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const optionA = modelOption('model-a');
+    const optionB = modelOption('model-b');
+    const selected = mod.els.modelsSelect.value;
+    const modelsBefore = modelsCalls;
+    const healthBefore = modelHealthCalls;
+    mod.els.modelHealthDetails.open = true;
+
+    const gate = makeDeferred();
+    const fresh = defaultQueryFixtures().modelHealth;
+    fresh.items = [{ ...fresh.items[0], success_rate: '0.90', sample_count: 5 }];
+    queryFixtures.modelHealth = fresh;
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: fresh }];
+    const event = mod.els.modelHealthRefresh.click();
+    await settle();
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(event.propagationStopped, true);
+    assert.equal(mod.els.modelHealthDetails.open, true, '刷新不得改变折叠状态');
+    assert.equal(modelHealthCalls, healthBefore + 1);
+    assert.equal(modelsCalls, modelsBefore);
+    assert.equal(mod.state.modelHealthPending, true);
+    assert.equal(mod.els.modelHealthRefresh.disabled, true);
+
+    await mod.refreshModelHealth();
+    assert.equal(modelHealthCalls, healthBefore + 1, '在途刷新去重');
+    gate.resolve();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthRefresh.disabled, false);
+    assert.equal(modelOption('model-a'), optionA, '标签应原地更新，不重建下拉框');
+    assert.equal(modelOption('model-b'), optionB);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面 · 未知）',
+        '健康响应缺模型条目时显示未知');
+    assert.equal(mod.els.modelsSelect.value, selected);
+    assert.ok(textOf(mod.els.modelHealthRows).includes('成功率 90%'));
+    assert.equal(textOf(mod.els.modelHealthRows).includes('成功率 98%'), false);
+    assert.equal(modelsCalls, modelsBefore);
+
+    mod.els.modelHealthDetails.open = false;
+    const collapsedEvent = mod.els.modelHealthRefresh.click();
+    await settle();
+    assert.equal(collapsedEvent.defaultPrevented, true);
+    assert.equal(collapsedEvent.propagationStopped, true);
+    assert.equal(mod.els.modelHealthDetails.open, false, '折叠状态下刷新也不得展开');
+    assert.equal(modelHealthCalls, healthBefore + 2);
+    assert.equal(modelsCalls, modelsBefore);
+});
+
+test('health refresh syncs popover option labels and preserves the selected model', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const panelSelect = mod.els.modelsSelect;
+    const popoverSelect = mod.els.popover.modelSelect;
+    const popoverOption = (name) => popoverSelect.children.find((option) => option.value === name) || null;
+    const popoverOptionA = popoverOption('model-a');
+    const popoverOptionB = popoverOption('model-b');
+    assert.equal(panelSelect.value, 'model-a');
+    assert.equal(popoverSelect.value, 'model-a');
+    assert.equal(popoverOptionA.textContent, 'model-a（当前模型 · 98%）');
+
+    const fresh = defaultQueryFixtures().modelHealth;
+    fresh.items = [{ ...fresh.items[0], success_rate: '0.90', sample_count: 5 }];
+    queryFixtures.modelHealth = fresh;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(popoverOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(popoverOption('model-b').textContent, 'model-b（未适配协议面 · 未知）');
+    assert.equal(popoverOption('model-a'), popoverOptionA, '悬浮窗选项原地改字，不重建节点');
+    assert.equal(popoverOption('model-b'), popoverOptionB, '悬浮窗选项原地改字，不重建节点');
+    assert.equal(panelSelect.value, 'model-a');
+    assert.equal(popoverSelect.value, 'model-a');
+    assert.equal(mod.els.popover.root.hidden, false);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('model health accepts a full 500-entry maximum-name response above 256 KiB', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const items = Array.from({ length: 500 }, (_, index) => ({
+        name: `m${String(index).padStart(4, '0')}${'x'.repeat(507)}`,
+        success_rate: '0.98',
+        sample_count: 1,
+        ttft_ms_p50: 100,
+        tps_p50: 12.5,
+        last_observed_at: '2026-12-15T00:00:00Z',
+    }));
+    const payload = { items };
+    const encoded = JSON.stringify(payload);
+    assert.ok(encoded.length > 262144, `expected payload above 256 KiB, got ${encoded.length}`);
+    assert.ok(encoded.length < 524288, `expected payload below 512 KiB, got ${encoded.length}`);
+    queryFixtures.modelHealth = payload;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealth.items.length, 500);
+    assert.equal(mod.els.modelHealthTitle.textContent, '模型表现（500）');
+    assert.equal(mod.els.modelHealthRows.children.length, 500);
+});
+
+test('model health accepts exactly 512 KiB and rejects one byte over', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const withSize = (value, size) => {
+        const probe = JSON.stringify({ ...value, padding: '' });
+        return { ...value, padding: 'x'.repeat(size - probe.length) };
+    };
+    const exact = withSize(defaultQueryFixtures().modelHealth, 524288);
+    assert.equal(Buffer.byteLength(JSON.stringify(exact), 'utf8'), 524288);
+    queryFixtures.modelHealth = exact;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealth.items.length, defaultQueryFixtures().modelHealth.items.length);
+
+    const over = withSize(defaultQueryFixtures().modelHealth, 524289);
+    assert.equal(Buffer.byteLength(JSON.stringify(over), 'utf8'), 524289);
+    queryFixtures.modelHealth = over;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealth, null);
+    assert.ok(mod.state.modelHealthError.includes('response_too_large'));
+});
+
+test('health failure drops only rate segments and hides rows again for an empty catalog', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.modelHealth, null);
+    assert.ok(mod.state.modelHealthError.includes('upstream_unavailable'));
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面）');
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '表现数据暂不可用。');
+
+    queryFixtures.models = { items: [] };
+    delete queryFixtures.modelHealthError;
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.models.items.length, 0);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+});
+
+test('a refresh after a health failure shows loading in flight, then the fresh result', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '表现数据暂不可用。');
+
+    // 再次刷新：在途期间必须显示读取中，而不是沿用上一轮的失败文案。
+    const gate = makeDeferred();
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: defaultQueryFixtures().modelHealth }];
+    const pending = mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true);
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '正在读取模型表现…');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(textOf(mod.els.modelHealthRows).includes('model-a · 成功率 98%'), true);
+});
+
+test('a login-invalid health response hides the block after status confirms invalid', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 409,
+        code: 'not_connected',
+        message: '登录已失效，请重新连接',
+    };
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalidated',
+    };
+    delete queryFixtures.status.username;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.status.value.state, 'invalid');
+    assert.equal(mod.state.modelHealth, null);
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+    assert.equal(mod.els.modelHealthRefresh.disabled, true);
+    assert.equal(textOf(mod.els.modelsSelect).includes('98%'), false);
+});
+
 test('apply-model failure rolls custom_url/custom_model back and keeps the source unchanged', async () => {
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
@@ -1506,6 +1836,8 @@ test('logout with remote_revoked=false tells the user the remote credential may 
     await mod.refreshStatus();
     await settle();
     assert.equal(mod.state.status.value.state, 'authorized');
+    assert.ok(mod.state.modelHealth);
+    mod.els.modelHealthDetails.open = true;
 
     queryFixtures.logout = { status: 'logged_out', remote_revoked: false, local_cleared: true };
     queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
@@ -1516,6 +1848,12 @@ test('logout with remote_revoked=false tells the user the remote credential may 
     assert.ok(mod.els.loginNote.textContent.includes('远端凭据可能仍有效'));
     assert.ok(mod.els.loginNote.textContent.includes('退出所有酒馆插件'));
     assert.equal(mod.els.logoutButton.hidden, true);
+    assert.equal(mod.state.modelHealth, null);
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0, '退出后即使明细曾展开，也不得留下旧行');
+    assert.equal(textOf(mod.els.modelsSelect).includes('98%'), false);
 });
 
 test('logout local-clear failure surfaces the 502 and never re-renders authorized (S2)', async () => {
@@ -1932,13 +2270,15 @@ test('H3/H4: account switch clears cached keys/models/balance and refetches', as
     resetAll();
     await mod.refreshStatus();
     await settle();
-    assert.ok(mod.state.keys && mod.state.models && mod.state.balance, 'initial authorized data loaded');
-    const before = { keys: keysCalls, models: modelsCalls, balance: balanceCalls };
+    assert.ok(mod.state.keys && mod.state.models && mod.state.balance && mod.state.modelHealth,
+        'initial authorized data loaded');
+    const before = { keys: keysCalls, models: modelsCalls, health: modelHealthCalls, balance: balanceCalls };
     queryFixtures.status = { ...statusPayload(), username: 'bob' };
     await mod.refreshStatus();
     // renderStatus 在发出重新拉取前同步清空旧账号缓存。
     assert.equal(mod.state.keys, null);
     assert.equal(mod.state.models, null);
+    assert.equal(mod.state.modelHealth, null);
     assert.equal(mod.state.balance, null);
     // 上下文缓存清空后 renderStatus 会立刻排一次重算：预算可能已同步回填，
     // 但旧账号的用量不得残留。
@@ -1946,8 +2286,9 @@ test('H3/H4: account switch clears cached keys/models/balance and refetches', as
     await settle();
     assert.ok(keysCalls > before.keys, 'keys refetched');
     assert.ok(modelsCalls > before.models, 'models refetched');
+    assert.ok(modelHealthCalls > before.health, 'model health refetched');
     assert.ok(balanceCalls > before.balance, 'balance refetched');
-    assert.ok(mod.state.keys && mod.state.models && mod.state.balance);
+    assert.ok(mod.state.keys && mod.state.models && mod.state.balance && mod.state.modelHealth);
     assert.equal(mod.state.authIdentity, 'bob');
 });
 
@@ -1975,6 +2316,103 @@ test('H4: an in-flight response from the previous account generation is discarde
     await settle();
     assert.equal(mod.state.keys.keys[0].name, '默认 key');
     assert.equal(mod.state.keysError, null);
+});
+
+test('same-username rebind clears a stale health error before the new data lands', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    // 先让一次健康请求失败，旧绑定留下一条错误。
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.ok(mod.state.modelHealthError);
+
+    // 新代际的健康数据用闸门挂住，才能观察「旧错误已清、新数据尚未取回」的中间态。
+    const gate = makeDeferred();
+    const freshHealth = { ...defaultQueryFixtures().modelHealth, auth_generation: TEST_GENERATION_B };
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: freshHealth }];
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    await mod.refreshStatus();
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    gate.resolve();
+    await settle();
+    assert.equal(mod.state.modelHealthError, null);
+    assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
+});
+
+test('same-username rebind clears health and a late old-generation response cannot restore it', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.ok(mod.state.modelHealth);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+
+    const staleGate = makeDeferred();
+    const staleHealth = {
+        auth_generation: TEST_GENERATION_A,
+        items: [{
+            name: 'stale-health-model',
+            success_rate: '1.00',
+            sample_count: 999,
+            ttft_ms_p50: 1,
+            tps_p50: 1,
+            last_observed_at: '2026-12-15T00:00:00Z',
+        }],
+    };
+    queryFixtures.modelHealthDeferred = [{ promise: staleGate.promise, value: staleHealth }];
+    const pendingOldHealth = mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true);
+
+    // username 不变，代际 A → B：清缓存、释放 pending，并立即取得 B 的数据。
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    // 新代际的健康数据换一个成功率（87% 而非旧的 98%），与旧响应可区分；
+    // 用闸门挂住，才能观察「旧缓存已清、新数据尚未取回」的中间态。
+    const freshGate = makeDeferred();
+    const freshHealth = {
+        auth_generation: TEST_GENERATION_B,
+        items: [{
+            name: 'model-a',
+            success_rate: '0.87',
+            sample_count: 3,
+            ttft_ms_p50: 120,
+            tps_p50: 9.5,
+            last_observed_at: '2026-12-16T00:00:00Z',
+        }],
+    };
+    queryFixtures.modelHealthDeferred = [{ promise: freshGate.promise, value: freshHealth }];
+    await mod.refreshStatus();
+    // 重绑分支必须当场清掉旧缓存，而不是等新响应回来覆盖。
+    assert.equal(mod.state.modelHealth, null, '重绑后旧健康缓存立即清空');
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true, '新代际健康请求已发出');
+    freshGate.resolve();
+    await settle();
+    assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthRefresh.disabled, false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
+    assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
+
+    // A 的请求现在才结束：本地世代守卫应先返回，不能覆盖 B，也不能锁死按钮。
+    staleGate.resolve();
+    await pendingOldHealth;
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.state.modelHealth.items[0].name, 'model-a');
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
+    assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
 });
 
 
@@ -4383,6 +4821,29 @@ test('query responses carrying another generation never render in the stale tab'
     assert.equal(mod.state.keys, null, '代际不符的 Key 列表必须丢弃');
     assert.equal(textOf(mod.els.keysList).includes('另一个账号的 key'), false,
         '不得把新绑定的 Key 画在旧身份下');
+
+    queryFixtures.modelHealth = {
+        ...defaultQueryFixtures().modelHealth,
+        auth_generation: TEST_GENERATION_B,
+        items: [{
+            name: 'other-binding-health',
+            success_rate: '1.00',
+            sample_count: 10,
+            ttft_ms_p50: 1,
+            tps_p50: 1,
+            last_observed_at: '2026-12-15T00:00:00Z',
+        }],
+    };
+    const statusBeforeHealthStale = statusCalls;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.ok(statusCalls > statusBeforeHealthStale, '代际不符必须触发 /status 复核');
+    assert.equal(mod.state.modelHealth, null, '代际不符的模型表现必须丢弃');
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(textOf(mod.els.modelHealthRows).includes('other-binding-health'), false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型）',
+        '代际不符时旧成功率也不得残留');
+    queryFixtures.modelHealth = defaultQueryFixtures().modelHealth;
 
     queryFixtures.models = {
         ...queryFixtures.models,

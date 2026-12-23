@@ -21,7 +21,8 @@ export const MODALITIES = Object.freeze(['text', 'image', 'embedding', 'tts', 'v
 export const STATUS_PROTOCOLS = Object.freeze(['chat', 'anthropic', 'responses']);
 
 export const MAX_CATALOG_ITEMS = 500;
-export const MAX_RESPONSE_BYTES = 262144;
+// 与服务端上游读取上限（512 KiB）对齐；模型表现等查询响应投影后再到浏览器。
+export const MAX_RESPONSE_BYTES = 524288;
 
 const MODEL_MAX_LENGTH = 512;
 const DECIMAL_6 = /^\d+\.\d{6}$/;
@@ -147,7 +148,7 @@ export const GATEWAY_HOST = 'gateway.apercus.ai';
 
 function isNonEmptyBoundedString(value, maxLength) {
     return typeof value === 'string' && value.length > 0 && value.length <= maxLength
-        && !/[\r\n\x00-\x1f\x7f]/.test(value);
+        && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
 /**
@@ -542,6 +543,79 @@ export function isModelSelectable(rawItem, bound) {
     const item = normalizeModelChoice(rawItem);
     if (item === null) return false;
     return item.protocol_faces.includes('chat');
+}
+
+// 模型表现（plugin /model-health 的六键投影）。与模型目录一样严格校验，但
+// 这里整包失败而不是跳过坏条目：成功率不能因单个坏字段变成推测数字。
+const HEALTH_SUCCESS_RATE = /^(0\.\d{2}|1\.00)$/;
+
+function healthSuccessRate(value) {
+    if (value === null) return '未知';
+    // 两位小数已经过 HEALTH_SUCCESS_RATE 校验，直接切掉小数位，避免浮点。
+    return `${value === '1.00' ? 100 : Number(value.slice(2))}%`;
+}
+
+function healthObservedAt(value) {
+    if (value === null) return '—';
+    const date = new Date(Date.parse(value));
+    const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const day = String(date.getUTCDate()).padStart(2, '0');
+    const hours = String(date.getUTCHours()).padStart(2, '0');
+    const minutes = String(date.getUTCMinutes()).padStart(2, '0');
+    return `${month}-${day} ${hours}:${minutes}`;
+}
+
+/**
+ * Validate the `{items:[{name,success_rate,sample_count,ttft_ms_p50,tps_p50,
+ * last_observed_at}]}` plugin response and map it to frozen display rows.
+ * Extra gateway/server keys are ignored; missing or malformed required keys
+ * reject the whole payload. The optional auth_generation is handled by the
+ * caller (state generation guard), not by this display projection.
+ * @param {unknown} payload
+ */
+export function modelHealthView(payload) {
+    if (!isPlainObject(payload) || !Array.isArray(payload.items)) {
+        return { ok: false, reason: 'model_health_envelope_invalid' };
+    }
+    if (payload.items.length > MAX_CATALOG_ITEMS) {
+        return { ok: false, reason: 'model_health_items_too_many' };
+    }
+    const rows = [];
+    for (const item of payload.items) {
+        if (!isPlainObject(item)) return { ok: false, reason: 'model_health_item_invalid' };
+        if (!isNonEmptyBoundedString(item.name, MODEL_MAX_LENGTH)) {
+            return { ok: false, reason: 'model_health_name_invalid' };
+        }
+        if (item.success_rate !== null
+            && (typeof item.success_rate !== 'string' || !HEALTH_SUCCESS_RATE.test(item.success_rate))) {
+            return { ok: false, reason: 'model_health_success_rate_invalid' };
+        }
+        if (!Number.isSafeInteger(item.sample_count) || item.sample_count < 0) {
+            return { ok: false, reason: 'model_health_sample_count_invalid' };
+        }
+        if (item.ttft_ms_p50 !== null && !isNonNegativeSafeInteger(item.ttft_ms_p50)) {
+            return { ok: false, reason: 'model_health_ttft_ms_p50_invalid' };
+        }
+        if (item.tps_p50 !== null
+            && (typeof item.tps_p50 !== 'number' || !Number.isFinite(item.tps_p50) || item.tps_p50 < 0)) {
+            return { ok: false, reason: 'model_health_tps_p50_invalid' };
+        }
+        if (item.last_observed_at !== null
+            && (typeof item.last_observed_at !== 'string' || item.last_observed_at.length === 0
+                || item.last_observed_at.length > 64
+                || Number.isNaN(Date.parse(item.last_observed_at)))) {
+            return { ok: false, reason: 'model_health_last_observed_at_invalid' };
+        }
+        rows.push(Object.freeze({
+            name: item.name,
+            successRate: healthSuccessRate(item.success_rate),
+            sampleCount: String(item.sample_count),
+            ttftMsP50: item.ttft_ms_p50 === null ? '—' : String(item.ttft_ms_p50),
+            tpsP50: item.tps_p50 === null ? '—' : String(item.tps_p50),
+            lastObservedAt: healthObservedAt(item.last_observed_at),
+        }));
+    }
+    return { ok: true, value: Object.freeze({ items: Object.freeze(rows) }) };
 }
 
 /**
