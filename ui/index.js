@@ -2519,7 +2519,8 @@ function renderModelHealthBlock() {
     const count = state.modelHealth ? state.modelHealth.items.length : 0;
     els.modelHealthTitle.textContent = `模型表现（${count}）`;
     if (!visible) return;
-    if (state.modelHealthError) {
+    // 刷新在途时优先显示加载提示：上一轮失败的文案不能盖住在途重试。
+    if (state.modelHealthError && !state.modelHealthPending) {
         els.modelHealthRows.append(h('p', 'ag-empty', '表现数据暂不可用。'));
         return;
     }

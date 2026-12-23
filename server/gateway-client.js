@@ -164,13 +164,9 @@ function requireObservedAt(value, makeInvalid) {
     return value;
 }
 
-// 账户摘要的金额：非负 JSON 整数微度，上界 2^53-1（超出即丢精度）。
-// 字符串形态（余额面的编码）在这里是形态错误，不是可容忍的变体。
-function requireMicro(value, makeInvalid) {
-    if (!Number.isSafeInteger(value) || value < 0) throw makeInvalid();
-    return value;
-}
-
+// 非负 JSON 安全整数：账户摘要的金额微度、模型表现的样本数与 P50 等共用，上界
+// 2^53-1（超出即丢精度）。字符串形态（余额面的编码）在这里是形态错误，
+// 不是可容忍的变体。
 function requireNonNegativeSafeInteger(value, makeInvalid) {
     if (!Number.isSafeInteger(value) || value < 0) throw makeInvalid();
     return value;
@@ -202,11 +198,11 @@ function requireNullableObservedAt(value, makeInvalid) {
 // 形态——单键合法性在此判，整组一致性由调用方判。
 function requireOptionalMicro(value, makeInvalid) {
     if (value === null) return null;
-    return requireMicro(value, makeInvalid);
+    return requireNonNegativeSafeInteger(value, makeInvalid);
 }
 
 // plan_expires_at 是时间戳，0 表示「未知」而非合法时刻——契约要求 ≥ 1。
-// 复用 requireMicro 的 ≥0 会放行 0，与其余三个金额键的语义对齐时漏掉这一个。
+// 复用 requireNonNegativeSafeInteger 的 ≥0 会放行 0，与其余三个金额键的语义对齐时漏掉这一个。
 function requireOptionalMillis(value, makeInvalid) {
     if (value === null) return null;
     if (!Number.isSafeInteger(value) || value < 1) throw makeInvalid();
@@ -744,14 +740,14 @@ function createGatewayClient(deps) {
             (payload, invalid) => {
                 if (!isPlainObject(payload)) throw invalid();
                 const money = {
-                    paid_balance: requireMicro(payload.paid_balance, invalid),
-                    project_free_balance: requireMicro(payload.project_free_balance, invalid),
-                    reserved: requireMicro(payload.reserved, invalid),
-                    debt: requireMicro(payload.debt, invalid),
-                    pending_topup: requireMicro(payload.pending_topup, invalid),
-                    issuable: requireMicro(payload.issuable, invalid),
-                    last_updated: requireMicro(payload.last_updated, invalid),
-                    total_remaining: requireMicro(payload.total_remaining, invalid),
+                    paid_balance: requireNonNegativeSafeInteger(payload.paid_balance, invalid),
+                    project_free_balance: requireNonNegativeSafeInteger(payload.project_free_balance, invalid),
+                    reserved: requireNonNegativeSafeInteger(payload.reserved, invalid),
+                    debt: requireNonNegativeSafeInteger(payload.debt, invalid),
+                    pending_topup: requireNonNegativeSafeInteger(payload.pending_topup, invalid),
+                    issuable: requireNonNegativeSafeInteger(payload.issuable, invalid),
+                    last_updated: requireNonNegativeSafeInteger(payload.last_updated, invalid),
+                    total_remaining: requireNonNegativeSafeInteger(payload.total_remaining, invalid),
                 };
                 const plan = {
                     plan_total: requireOptionalMicro(payload.plan_total, invalid),
