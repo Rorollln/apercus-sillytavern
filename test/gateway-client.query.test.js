@@ -273,11 +273,20 @@ test('fetchModelHealth projects the six required keys and drops extra gateway fi
         { items: [{ ...baseItem, last_observed_at: 'x'.repeat(65) }] },
     ];
     for (const payloadBad of bad) {
-        await assertRejectsFixed(
+        await assert.rejects(
             makeClient(makeFetch(jsonResponse(payloadBad))).fetchModelHealth('cred_abc'),
-            'plugin_model_health_fetch_failed',
+            (error) => {
+                assert.equal(error.code, 'plugin_model_health_fetch_failed');
+                assert.equal(error.message, '网关模型表现查询失败：网关不可用或响应无效。');
+                assert.equal(error.invalidShape, true);
+                return true;
+            },
         );
     }
+    // 条数上限的边界：恰好 500 条通过（501 条在上面的 bad 里已覆盖拒绝）。
+    const atLimit = await makeClient(makeFetch(jsonResponse({ items: new Array(500).fill(baseItem) })))
+        .fetchModelHealth('cred_abc');
+    assert.equal(atLimit.items.length, 500);
 });
 
 test('query response bodies allow exactly 512 KiB and reject one byte over', async () => {
@@ -308,7 +317,16 @@ test('query response bodies allow exactly 512 KiB and reject one byte over', asy
             };
         },
     };
-    await assertRejectsFixed(makeClient(makeFetch({ status: 200, body })).fetchModelHealth('cred_abc'), 'plugin_model_health_fetch_failed');
+    await assert.rejects(
+        makeClient(makeFetch({ status: 200, body })).fetchModelHealth('cred_abc'),
+        (error) => {
+            assert.equal(error.code, 'plugin_model_health_fetch_failed');
+            assert.equal(error.message, '网关模型表现查询失败：网关不可用或响应无效。');
+            // 超限是有界读取失败，不是上游形态不符，路由层按 upstream_unavailable 折叠。
+            assert.equal(error.invalidShape, false);
+            return true;
+        },
+    );
     assert.equal(cancelled, true, '超 512 KiB 一字节也应取消正文流');
 });
 

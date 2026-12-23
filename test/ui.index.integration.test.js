@@ -1587,6 +1587,36 @@ test('health failure drops only rate segments and hides rows again for an empty 
     assert.equal(mod.els.modelHealthRows.children.length, 0);
 });
 
+test('a refresh after a health failure shows loading in flight, then the fresh result', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '表现数据暂不可用。');
+
+    // 再次刷新：在途期间必须显示读取中，而不是沿用上一轮的失败文案。
+    const gate = makeDeferred();
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: defaultQueryFixtures().modelHealth }];
+    const pending = mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true);
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '正在读取模型表现…');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(textOf(mod.els.modelHealthRows).includes('model-a · 成功率 98%'), true);
+});
+
 test('a login-invalid health response hides the block after status confirms invalid', async () => {
     resetAll();
     await mod.refreshModels();
@@ -2288,6 +2318,36 @@ test('H4: an in-flight response from the previous account generation is discarde
     assert.equal(mod.state.keysError, null);
 });
 
+test('same-username rebind clears a stale health error before the new data lands', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    // 先让一次健康请求失败，旧绑定留下一条错误。
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.ok(mod.state.modelHealthError);
+
+    // 新代际的健康数据用闸门挂住，才能观察「旧错误已清、新数据尚未取回」的中间态。
+    const gate = makeDeferred();
+    const freshHealth = { ...defaultQueryFixtures().modelHealth, auth_generation: TEST_GENERATION_B };
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: freshHealth }];
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    await mod.refreshStatus();
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    gate.resolve();
+    await settle();
+    assert.equal(mod.state.modelHealthError, null);
+    assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
+});
+
 test('same-username rebind clears health and a late old-generation response cannot restore it', async () => {
     resetAll();
     queryFixtures.status = statusPayload();
@@ -2316,12 +2376,33 @@ test('same-username rebind clears health and a late old-generation response cann
     // username 不变，代际 A → B：清缓存、释放 pending，并立即取得 B 的数据。
     queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
     queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    // 新代际的健康数据换一个成功率（87% 而非旧的 98%），与旧响应可区分；
+    // 用闸门挂住，才能观察「旧缓存已清、新数据尚未取回」的中间态。
+    const freshGate = makeDeferred();
+    const freshHealth = {
+        auth_generation: TEST_GENERATION_B,
+        items: [{
+            name: 'model-a',
+            success_rate: '0.87',
+            sample_count: 3,
+            ttft_ms_p50: 120,
+            tps_p50: 9.5,
+            last_observed_at: '2026-12-16T00:00:00Z',
+        }],
+    };
+    queryFixtures.modelHealthDeferred = [{ promise: freshGate.promise, value: freshHealth }];
     await mod.refreshStatus();
+    // 重绑分支必须当场清掉旧缓存，而不是等新响应回来覆盖。
+    assert.equal(mod.state.modelHealth, null, '重绑后旧健康缓存立即清空');
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true, '新代际健康请求已发出');
+    freshGate.resolve();
     await settle();
     assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
     assert.equal(mod.state.modelHealthPending, false);
     assert.equal(mod.els.modelHealthRefresh.disabled, false);
-    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
     assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
 
     // A 的请求现在才结束：本地世代守卫应先返回，不能覆盖 B，也不能锁死按钮。
@@ -2330,7 +2411,7 @@ test('same-username rebind clears health and a late old-generation response cann
     await settle();
     assert.equal(mod.state.modelHealthPending, false);
     assert.equal(mod.state.modelHealth.items[0].name, 'model-a');
-    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
     assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
 });
 

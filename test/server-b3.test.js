@@ -9,6 +9,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createCore } = require('../server/core.js');
+const { createGatewayClient } = require('../server/gateway-client.js');
 
 const LOGIN_CREDENTIAL = 'login_credential_should_never_leave';
 const BINDING_KEY = 'agw_key_secret_value';
@@ -31,6 +32,15 @@ function makeRes() {
         setHeader(name, value) { headers[name.toLowerCase()] = value; },
         end(value) { this.body = value || ''; },
     };
+}
+
+function streamOf(text) {
+    return new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode(text));
+            controller.close();
+        },
+    });
 }
 
 async function call(handler, req) {
@@ -350,6 +360,43 @@ test('GET /model-health: a stale 401 credential mismatch does not clear the newe
     assert.equal(result.json().error.message, MESSAGES.loginInvalid);
     assert.equal(h.writes.clear, 0);
     assert.equal(h.store.get('/u/alice').loginCredential, 'new-credential');
+});
+
+test('GET /model-health: malformed upstream shape is 502 upstream_invalid_response and never echoes the body', async () => {
+    const MARKER = 'upstream_health_marker_invalid';
+    const gateway = makeGateway();
+    // 用真实客户端 + 假 fetch 走完整投影链路：缺键的条目必须整包拒绝。
+    gateway.client = createGatewayClient({
+        fetchImpl: async () => ({
+            status: 200,
+            body: streamOf(JSON.stringify({ items: [{ name: MARKER }] })),
+        }),
+    });
+    const h = buildCore({ gateway });
+    h.store.set('/u/alice', makeAuthRecord());
+    const result = await call(h.core.handlers.modelHealth, getReq('/model-health'));
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_invalid_response');
+    assert.equal(result.body.includes(MARKER), false);
+    assertNoStore(result);
+});
+
+test('GET /model-health: upstream failure is 502 upstream_unavailable and never echoes the body', async () => {
+    const MARKER = 'upstream_health_marker_unavailable';
+    const gateway = makeGateway();
+    gateway.client = createGatewayClient({
+        fetchImpl: async () => ({
+            status: 503,
+            body: streamOf(JSON.stringify({ error: { code: 'unavailable', message: MARKER } })),
+        }),
+    });
+    const h = buildCore({ gateway });
+    h.store.set('/u/alice', makeAuthRecord());
+    const result = await call(h.core.handlers.modelHealth, getReq('/model-health'));
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_unavailable');
+    assert.equal(result.body.includes(MARKER), false);
+    assertNoStore(result);
 });
 
 test('query 401 whose local clear fails still reports invalid and never re-authorizes (S5)', async () => {
@@ -835,15 +882,22 @@ test('G4: login_invalidated denies plan/apply/query without touching residual ke
     assert.equal(plan.json().error.message, MESSAGES.loginInvalid);
     assert.equal(upstreamCalls, 0);
 
-    // 查询面：不读取残信封、不打上游。
-    for (const name of ['keys', 'models', 'balance']) {
-        const result = await call(h.core.handlers[name], getReq(`/${name}`));
+    // 查询面：不读取残信封、不打上游。handler 名与路由路径不同名
+    // （modelHealth ↔ /model-health），按二元组遍历。
+    for (const [name, path] of [
+        ['keys', '/keys'],
+        ['models', '/models'],
+        ['balance', '/balance'],
+        ['modelHealth', '/model-health'],
+    ]) {
+        const result = await call(h.core.handlers[name], getReq(path));
         assert.equal(result.statusCode, 409, name);
         assert.equal(result.json().error.message, MESSAGES.loginInvalid, name);
     }
     assert.equal(h.gateway.calls.keys.length, 0);
     assert.equal(h.gateway.calls.models.length, 0);
     assert.equal(h.gateway.calls.balance.length, 0);
+    assert.equal(h.gateway.calls.modelHealth.length, 0);
 
     // /apply-model：拒绝，不写 Custom。
     const apply = await call(h.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
