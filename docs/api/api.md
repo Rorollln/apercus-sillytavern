@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.4。登记 13 条插件内部路由；其中 plugin-2.5 为契约先行，尚未实现，待后续实现 PR 挂载。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.5。登记 13 条插件内部路由。plugin-3.3 的「不设超时、不自动重试」为契约先行（2026-12-24 登记）：返工 PR 合入主线前，现行实现仍按 v0.4 行为（仍设超时并重试一次，可回 504 `upstream_timeout`）。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -71,10 +71,9 @@
 | 502 | `custom_source_write_failed` | Custom 源 key 明确未写入 |
 | 502 | `custom_source_write_partial` | Custom 源 key 已写或写入结果不确定 |
 | 502 | `logout_local_clear_failed` | 退出时本地凭据清理失败 |
-| 504 | `upstream_timeout` | 上游超时且重试后仍超时；仅 `/plan` |
 | 500 | `internal_error` | 未归类内部错误 |
 
-> 上游/网关错误由插件折叠为 502/504，不展开网关错误码；504 只有 `/plan` 可达。账户摘要仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对状态/错误码，message 用插件固定文案；其余 403/503 折叠为 502 `upstream_unavailable`，不转发上游正文。
+> 上游/网关错误由插件折叠为 502，不展开网关错误码。账户摘要仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对状态/错误码，message 用插件固定文案；其余 403/503 折叠为 502 `upstream_unavailable`，不转发上游正文。
 
 ## plugin-0. 端点总表
 
@@ -224,7 +223,7 @@
 
 ### plugin-2.5 GET `/model-health`
 
-请求：无；不解析查询参数，无 422 面。实现状态：未实现，待后续实现 PR 挂载；实现与测试通过独立实现 PR 交付，契约转正 docs PR 只登记本节及相关行为清单。
+请求：无；不解析查询参数，无 422 面。实现状态：已实现（#13，合入主线 `dc24b84`）。
 
 数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`。本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
 
@@ -279,9 +278,11 @@
 
 成功 200：`{text}`。
 
-上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞时不登记、不清理，直接按冲突回答；连接在途或发起中、复读失败时只登记延迟失效。凭据不匹配或复读失败等未确认分支按固定失效文案回 409 `not_connected`，客户端会据此清 Custom，但服务端未必已完成清理；最终以 `/status` 为准。刷新路径上内部 epoch 已变 → 409，不写信封。
+插件（界面与服务端两侧）不为 `/plan` 设超时（运行时自带的默认上限不在本契约内；401 后的 key 刷新走查询面，不属于本条范围），也不自动重试。运行时或网络层产生的超时、连接失败与上游 5xx 一律 502 `upstream_unavailable`，由用户手动重试；其他非 200 状态同为 502 `upstream_unavailable`（与 v0.4 一致）；200 但正文超限、不可解析或缺少 `choices[0].message.content` → 502 `upstream_invalid_response`，同样不重试。数据面 401 时刷新一次 key 后重发一次（既有行为）；刷新无法进行，或刷新失败（下文各 409 分支除外）→ 502 `binding_invalidated`。重发不再刷新、不再重发，结果按首次发送的同一规则映射，其中仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞时不登记、不清理，直接按冲突回答；连接在途或发起中、复读失败时只登记延迟失效。凭据不匹配或复读失败等未确认分支按固定失效文案回 409 `not_connected`，客户端会据此清 Custom，但服务端未必已完成清理；最终以 `/status` 为准。刷新路径上内部 epoch 已变 → 409，不写信封。
 
-错误：401 / 403 / 409 / 422 / 429 / 502 / 504。
+实现状态：「不设超时、不自动重试」为契约先行，待返工 PR；合入前见文首说明。
+
+错误：401 / 403 / 409 / 422 / 429 / 502。
 
 ## plugin-4. 限流
 
