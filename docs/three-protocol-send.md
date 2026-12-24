@@ -129,7 +129,7 @@ adapter 翻译回 OpenAI chat JSON / SSE → ST 服务端 → ST 前端
 
 - `init(router)` 创建 `node:http` server，只绑定 `127.0.0.1` 的**单个编译期常量端口**（草案 `17861`，待拍板；实现时登记）。不使用 OS 临时端口：临时端口随 ST/插件重启变化，旧设置、旧标签页、恢复预设会指向旧端口；旧端口被本机其他进程抢占后会收到带凭据请求。
 - **固定端口不放退路**：`listen` 遇 `EADDRINUSE` 或任何失败，不得换端口重试；记录 `relay unavailable`，不激活 relay credential 接受路径，UI 禁用非 chat 面，`/apply-model` prepare 与 `/relay-sync` 对非 chat 拒绝。同机多个 ST 实例只有一个能启用非 chat 面；chat 直连不受影响。
-- **启动清理与轮换（ST 开始监听前，`init()` 在 `preSetupTasks` 中）**：通过 ST users 模块目录枚举定位用户（不自行猜路径；启动阶段没有 `req.user`，必须逐用户按精确归属处理，不能按请求身份回落）。读取绑定信封里的 `relay_ownership`（目标 URL/face、active/pending/history 指纹）。bind 失败时：
+- **启动清理与轮换（插件 `init(router)` 在 ST 开始监听前由插件加载器调用）**：通过 ST users 模块 `getUserDirectoriesList()` 枚举用户目录定位用户（不自行猜路径；启动阶段没有 `req.user`，必须逐用户按精确归属处理，不能按请求身份回落）。读取绑定信封里的 `relay_ownership`（目标 URL/face、active/pending/history 指纹）。bind 失败时：
   - 仅处理 settings `custom_url` 字节等于插件写入的 relay 目标（active 或 pending target）的配置；
   - 先清插件自有 `custom_url`（或置明确不可用值）；
   - 再按 §4.3 归属删除插件自有 `api_key_custom` 条目（chat 网关 key 按值匹配 `custom_keys`/信封 key；relay 条目按 SHA-256 指纹匹配条目值），按条目 id 删除并重新枚举确认 active 不含插件值且无 inactive 插件条目；用户自有/非插件条目绝不删除；
