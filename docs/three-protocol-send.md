@@ -1,6 +1,6 @@
 # 三协议发送设计稿（chat / responses / anthropic）——最终选型 v1.1
 
-**状态：最终选型，未实现。** 本稿为设计稿；实现前需完成阶段 0 的 `AGENTS.md` 硬边界修订与插件内部契约 docs PR。未定字段、端口与错误码以「待拍板」标注，见 §9。
+**状态：最终选型，已在本地分支实现（未验收、未生产启用）。** 本稿为历史设计稿；阶段 0 的 `AGENTS.md` 硬边界修订与插件内部契约已在本分支登记（`docs/api/api.md` 当前 v0.25+），实现与回归测试本地完成，待 C1/C2/C3 与真实 ST 门控验收。未定字段、端口与错误码以「待拍板」标注，见 §9。
 
 ## 0. 最终决定（先看这里）
 
@@ -11,7 +11,7 @@
 - 非 chat 面首期（P0）只允许从**空 Custom 配置**或**插件自有 Custom 配置**进入；第三方 URL / 非插件 `api_key_custom` 条目在确认后也不覆盖，提示用户先自行清空。清理确认后（且用户未在非 chat 期间手动添加非插件条目时），非 chat 状态下 ST `api_key_custom` 不保留插件网关 key 或用户自有 key 的 inactive 条目，避免 ST 1.19 `secret_id` 选中历史条目；残余见 §6.3。
 - 不选 D2（三面全部走中继）：D1 保留 v3 现有 chat 连接、key 刷新、Custom 源清理与 UI 回滚逻辑，chat 不依赖中继存活/端口绑定；代价是 chat 继续保留 v3 已有的 ST Custom 源残余（见 §6.3），该残余已在项目部署边界内登记。
 - 不修改 SillyTavern 源码、不新增后端 source、不手填/共享 key、不引入网关侧替代凭据；relay credential 仅用于 ST 服务端到本插件回环中继的本地认证，不能直接认证网关数据面，但持有它可通过回环中继、以绑定用户的网关 key 发起模型调用（受中继准入、绑定状态与网关配额/策略约束），是受保护的本地 bearer 能力。
-- 关键实现决定：固定回环端口（不放退路，端口号待拍板）、非 chat 用不透明 relay credential、模型列表复用网关插件查询面 `/api/plugin/me/models`、`/status.protocols` 保持现状不冒充已连接、P0 只做纯文本 + 流式/非流式；face 与目标 URL 由服务端求值并强制校验，不信任请求字段。
+- 关键实现决定：固定回环端口（不放退路，编译期常量 `17861`）、非 chat 用不透明 relay credential、模型列表复用网关插件查询面 `/api/plugin/me/models`、`/status.protocols` 保持现状不冒充已连接、P0 只做纯文本 + 流式/非流式；face 与目标 URL 由服务端求值并强制校验，不信任请求字段。
 - **网关依赖**：按 Gateway 最新 `origin/main`（`3889b2b9`）核对，`POST /v1/responses` 在 v1.30 批次为**契约先行、实现批未挂载**（部署前 `/v1/responses` 不可达、按 JSON 404；旧 `/responses/v1/responses` 的 501 占位已随 v1.30 退役）；首个可交付面优先 `anthropic`，`responses` 适配器可先实现/单测，但真实 ST 门控必须在网关挂载且有目标模型后进行，未挂载前 UI 与服务端均不启用该面。
 
 ## 1. 核对基准与仓库现状
@@ -130,7 +130,7 @@ adapter 翻译回 OpenAI chat JSON / SSE → ST 服务端 → ST 前端
 
 ### 4.2 中继生命周期、固定端口与资源控制
 
-- `init(router)` 创建 `node:http` server，只绑定 `127.0.0.1` 的**单个编译期常量端口**（草案 `17861`，待拍板；实现时登记）。不使用 OS 临时端口：临时端口随 ST/插件重启变化，旧设置、旧标签页、恢复预设会指向旧端口；旧端口被本机其他进程抢占后会收到带凭据请求。
+- `init(router)` 创建 `node:http` server，只绑定 `127.0.0.1` 的**单个编译期常量端口**（`17861`，已按契约登记）。不使用 OS 临时端口：临时端口随 ST/插件重启变化，旧设置、旧标签页、恢复预设会指向旧端口；旧端口被本机其他进程抢占后会收到带凭据请求。
 - **固定端口不放退路**：`listen` 遇 `EADDRINUSE` 或任何失败，不得换端口重试；记录 `relay unavailable`，不激活 relay credential 接受路径，UI 禁用非 chat 面，`/apply-model` prepare 与 `/relay-sync` 对非 chat 拒绝。同机多个 ST 实例只有一个能启用非 chat 面；chat 直连不受影响。
 - **启动清理与轮换（插件 `init(router)` 在 ST 开始监听前由插件加载器调用）**：通过 ST users 模块 `getUserDirectoriesList()` 枚举现有用户目录定位用户（不自行猜路径；启动阶段没有 `req.user`，必须逐用户按精确归属处理，不能按请求身份回落）。读取绑定信封里的 `relay_ownership`（目标 URL/face、active/pending/history 指纹）。任何对 ST `settings.json` 的写都必须是原子读-改-写，保留无关设置，且只匹配插件写入的精确 relay 目标 URL；settings 写失败不得跳过撤销映射与删除插件自有 secret。bind 失败时：
   - settings 可读且 `custom_url` 字节等于插件 relay 目标（active base 或 pending target）：先原子清除插件自有 `custom_url`（或置明确不可用值）；
@@ -150,7 +150,7 @@ adapter 翻译回 OpenAI chat JSON / SSE → ST 服务端 → ST 前端
 - `exit()`：先 abort 所有在途上游请求，再关闭 server；优雅关闭有截止时间（例如 1 秒），超时 `closeAllConnections`，不阻塞 ST 退出。
 - 资源上限：请求体 32 MiB（与网关一致）；非流式响应 4 MiB（与网关文本响应上限对齐，超限固定失败）；SSE 单事件统一上限 4 MiB（responses 与网关 4MiB 上限对齐；其他面网关可能更严，如通用默认 1MiB，中继 4MiB 只是本地防膨胀硬上限，不替代/放宽网关自身限制）；`GET /models` 响应 512 KiB；中继并发硬上限（常量如 16），超限固定 503，不无限排队。流式转发使用 Node 原生 `node:stream`（`Readable.fromWeb` + 自定义 SSE `Transform` + `stream/promises.pipeline`）获得背压与错误传播，取消/超时用 `AbortController` 合并信号（不手写 drain，不整段缓存）；只有 SSE 事件大小门控、首事件提交前门控与固定错误帧转换需要自定义。
 - 上游等待不设短于网关契约的超时；网关超时（非流式 300s、流式空闲 300s / 总时长 1800s）和客户端断开 abort 共同收口；中继只加防悬挂兜底，不提前截断合法长流。
-- 端口与可用面通过现有受 ST 登录态保护的 `GET /status` 的 `relay` 字段暴露给 UI（草案 `{ base_url, faces }`，字段形状待拍板）；`faces` 是服务端按已落地/已验证/网关挂载门控适配器与中继状态求出的非 chat 交集；不新增 `/relay-info` 路由，不得返回 key、relay credential 或指纹。
+- 端口与可用面通过现有受 ST 登录态保护的 `GET /status` 的 `relay` 字段暴露给 UI（`{ base_url, faces, listening }`，已按契约登记）；`faces` 是服务端按已落地/已验证/网关挂载门控适配器与中继状态求出的非 chat 交集；不新增 `/relay-info` 路由，不得返回 key、relay credential 或指纹。
 
 ### 4.3 relay credential 与归属
 
@@ -166,7 +166,7 @@ adapter 翻译回 OpenAI chat JSON / SSE → ST 服务端 → ST 前端
   - 进入非 chat 的过程中（`/relay-sync` 提交时），删除 ST `api_key_custom` 中**所有插件自有 chat 网关 key 条目**（按 `custom_keys`/信封 key 值匹配、按条目 id 删除），信封仍保留当前网关 key 供切回 chat 重写；
   - `/relay-sync` 写入新 relay credential 后，删除除当前 active relay credential 外的**所有插件自有条目**（旧 relay 凭据 + 任何残留网关 key），并重新枚举确认 `api_key_custom` 只含当前 active relay credential（无 inactive 插件条目）；若发现非插件条目则 fail-closed（不删除、禁用非 chat、清插件 relay URL）；
   - 在清理确认（`api_key_custom` 只含当前 active relay credential、无 inactive 插件条目）的不变量下，旧 `secret_id` 指向已删除/旧条目时 ST `readSecret` 返回空串或旧 relay credential，中继一律 401，不会选中网关 key 或用户 key；切回 chat 时同样先删 relay 条目再写当前网关 key。若清理未确认或用户之后手动添加非插件条目，残余见 §6.3。
-- **单记录 `relay_ownership`（schema 待拍板）**：绑定信封扩展单一 `relay_ownership` 记录，字段至少覆盖 `base_url`、`face`、`active`（当前活跃 relay credential 的 SHA-256 指纹）、可选 `pending`（`target_base_url`、`face`、可选的 `new_fingerprint`）、可选 `history`（历史 relay 指纹，有界）；**relay credential 在信封中只存指纹，不存明文**。`custom_keys` 继续按 v3 管理 chat 网关 key（raw 值，≤8，仅 chat 状态）；relay 指纹不进入 `custom_keys` 的 LRU。旧 relay 凭据被替换后进入 `history`，淘汰前先按指纹匹配 ST 条目并删除；任何路径不得淘汰当前活跃 relay 指纹。**所有信封重序列化路径**（`backfillAuthGeneration`、`writeBinding`、`refreshKey`、`writeCustomSourceKey` 及其回滚/写入失败回滚等）必须完整保留既有 `relay_ownership`，不得丢失或截断；`writeBinding` 同账号同 key 重连保留既有 `relay_ownership`，换账号/换 key 在覆盖前先按旧信封清理插件自有网关 key 与 relay 条目，新信封不继承旧 `relay_ownership`。active 与 pending 并存时只按 settings `custom_url` 精确匹配的目标决定当前归属；URL 均不匹配即视为 stale，按 §4.2 在确认清理插件自有条目后清除。
+- **单记录 `relay_ownership`（schema 已按契约登记）**：绑定信封扩展单一 `relay_ownership` 记录，字段至少覆盖 `base_url`、`face`、`active`（当前活跃 relay credential 的 SHA-256 指纹）、可选 `pending`（`target_base_url`、`face`、可选的 `new_fingerprint`）、可选 `history`（历史 relay 指纹，有界）；**relay credential 在信封中只存指纹，不存明文**。`custom_keys` 继续按 v3 管理 chat 网关 key（raw 值，≤8，仅 chat 状态）；relay 指纹不进入 `custom_keys` 的 LRU。旧 relay 凭据被替换后进入 `history`，淘汰前先按指纹匹配 ST 条目并删除；任何路径不得淘汰当前活跃 relay 指纹。**所有信封重序列化路径**（`backfillAuthGeneration`、`writeBinding`、`refreshKey`、`writeCustomSourceKey` 及其回滚/写入失败回滚等）必须完整保留既有 `relay_ownership`，不得丢失或截断；`writeBinding` 同账号同 key 重连保留既有 `relay_ownership`，换账号/换 key 在覆盖前先按旧信封清理插件自有网关 key 与 relay 条目，新信封不继承旧 `relay_ownership`。active 与 pending 并存时只按 settings `custom_url` 精确匹配的目标决定当前归属；URL 均不匹配即视为 stale，按 §4.2 在确认清理插件自有条目后清除。
 - **归属判定（统一规则）**：
   1. **URL 归属**：只有 settings `custom_url` 字节等于 `relay_ownership` 记录的插件写入 relay 目标 URL（active base 或 pending target）时，才允许清理/重写/同步该 URL；否则视为用户配置不碰。
   2. **secret 归属**：ST `api_key_custom` 条目值匹配以下任一才属于插件自有：信封当前网关 key、`custom_keys` 历史网关 key、`relay_ownership.active/pending/history` 的 SHA-256 指纹。清理按条目 id 删除并读回确认；非插件条目绝不删除。
@@ -365,7 +365,7 @@ P0 目标是让只有 `anthropic` / `responses` 面的文本模型完成正常�
    - **失败/不确定回滚**：不得把旧网关 key 写回仍指向中继的 `api_key_custom`；若旧值是插件网关 key，先确认 settings 可读、`custom_url` 已恢复网关 base 且无 `relay_ownership` 才能恢复，否则清除插件自有凭据/URL，或保留 pending 供启动与 `/relay-sync` 修复，同时 UI 禁用非 chat 面；P0 不修改/不删除用户自有 secret（清理枚举需要读取以识别归属）；settings 不可读时不得回落到旧放行逻辑；
    - 仅当用户确认切源时，才通过 ST 原生切换入口改 `chat_completion_source`。
 5. **非 chat 面硬性拒绝用户自定义注入**：`custom_include_body`、`custom_exclude_body`、`custom_include_headers` 任一非空时，禁止应用/切换到非 chat 面（确认前提示阻止，`/apply-model`、`/relay-sync`、`/status` 设置检查都拒绝）；这些字段会覆盖 `stream`/`model`/`messages`/Authorization 等语义或造成 ST 与中继响应类型判断不一致。`custom_prompt_post_processing` 非 `NONE` 时同样拒绝/要求关闭（ST 服务端会重排 messages）。这些值也会随浏览器请求进入 ST 服务端（`custom_include_headers` 在 Authorization 合并之后覆盖）；设置检查只是前置，运行时由中继按最终请求体/响应形态 fail-closed 校验（错误凭据被覆盖则 401 不转发），残余见 §6.3。
-6. 固定端口与 relay credential 同步：ST 设置保存固定回环端口 URL；服务端 `init()` 做启动归属核对/清理，并在 bind 成功且归属匹配时完成本进程轮换（内部写入协议，新铸凭据）；ST/插件重启后 UI 加载触发受保护的 `POST /relay-sync` 幂等确认；用户经插件可观测路径改成第三方 URL/值时立即撤销 relay 映射，不覆盖、不写入并禁用 relay 面。中继状态/可用面通过 `GET /status` 的 `relay` 字段发现（`{ base_url, faces }`，形状待拍板），不新增 `/relay-info`。ST 原生设置若在插件钩子之外被修改，服务端只在下次插件路由（含 `/status`）或重启清理时发现，不承诺同一时刻撤销。
+6. 固定端口与 relay credential 同步：ST 设置保存固定回环端口 URL；服务端 `init()` 做启动归属核对/清理，并在 bind 成功且归属匹配时完成本进程轮换（内部写入协议，新铸凭据）；ST/插件重启后 UI 加载触发受保护的 `POST /relay-sync` 幂等确认；用户经插件可观测路径改成第三方 URL/值时立即撤销 relay 映射，不覆盖、不写入并禁用 relay 面。中继状态/可用面通过 `GET /status` 的 `relay` 字段发现（`{ base_url, faces, listening }`），不新增 `/relay-info`。ST 原生设置若在插件钩子之外被修改，服务端只在下次插件路由（含 `/status`）或重启清理时发现，不承诺同一时刻撤销。
 7. 退出登录/失效清理：按 §4.3 归属规则清理插件拥有的 `api_key_custom`（网关 key 或活跃/旧 relay credential 条目）与插件写入的 relay `custom_url`；先撤销映射，再尝试原子清插件 relay URL（仅当 settings 可读且精确匹配插件目标；写失败不跳过后续步骤），再按归属删除插件条目并读回确认无插件条目残留；清理确认后才清除 `relay_ownership`，失败保留记录并 fail-closed；不把 ST 复活的历史网关 key 发往回环；用户自有配置保留。`/release-custom-key` 无条件撤销映射并清理插件自有条目，不只依赖保存的 URL 已变为第三方。
 8. 浏览器侧：插件不写 `localStorage` / `sessionStorage`；`custom_url` 只含 loopback 地址与 face，不含 key/credential；插件流程不把敏感值放入前端状态。敏感值只在 ST 服务端 secret（v3 既有命名空间与 `api_key_custom`）与中继进程内存。relay credential 由 `/relay-sync`/启动轮换经 ST SecretManager 写入，不经过浏览器/前端状态。**例外**：若部署把 ST `allowKeysExposure` 设为 `true`，ST 原生 `/api/secrets/view`/`/find` 可回显 secret 原值；部署前置必须保持默认 `false`（§6.2）。
 9. 现有 v3 UI 清理逻辑（`isGatewayCustomTarget`、`isNonGatewayCustomUrl`、`cleanupCustomKey`、预设切换清理）必须把“插件自有的固定 relay URL + relay credential”识别为合法目标，不能在生成前/预设切换时误删 relay credential；当前 `isNonGatewayCustomUrl` 会把任何非 `api.apercus.ai` HTTPS 目标（包括 `127.0.0.1` 中继）判为非网关，实施时必须增加精确的插件自有 relay 目标分支。`OAI_PRESET_CHANGED_BEFORE` 触发清理时保存的设置仍是旧 relay URL，而预设即将切到第三方 URL：UI 必须在该钩子调用 `/release-custom-key` 并无条件撤销映射/清理插件条目，不能等保存 URL 变成第三方后才清理；生成前检查同样继续触发。非 chat 面禁用防截断分节（B2），不注入 `apercus_antitrunc*`。
@@ -373,12 +373,12 @@ P0 目标是让只有 `anthropic` / `responses` 面的文本模型完成正常�
 ### 4.10 状态与能力发现
 
 - `GET /status` 的 `connected` 继续固定 `false`，`/status.protocols` 保持现有全 `false` 语义，不把适配器可用显示成“已接通”。
-- `GET /status` 增加受登录态保护的 `relay` 字段（草案 `{ base_url, faces }`，形状待拍板），返回固定中继 base 与**服务端求出的非 chat 可用 face 交集**（已落地/已验证且满足网关挂载门控的适配器 ∩ 中继可用；不包含 `chat`，不暴露内部常量名）；不新增 `/relay-info` 路由。UI 模型选择条件：`protocol_faces` 含 `chat` → `chat`；否则 `protocol_faces ∩ status.relay.faces`；不依赖 `/status.protocols`，也不单独读取 `VERIFIED_FACES`。chat 永远不因中继不可用而禁用。
+- `GET /status` 增加受登录态保护的 `relay` 字段（`{ base_url, faces, listening }`），返回固定中继 base 与**服务端求出的非 chat 可用 face 交集**（已落地/已验证且满足网关挂载门控的适配器 ∩ 中继可用；不包含 `chat`，不暴露内部常量名）；不新增 `/relay-info` 路由。UI 模型选择条件：`protocol_faces` 含 `chat` → `chat`；否则 `protocol_faces ∩ status.relay.faces`；不依赖 `/status.protocols`，也不单独读取 `VERIFIED_FACES`。chat 永远不因中继不可用而禁用。
 - 模型目录仍只展示网关返回的协议面；目录展示不等于可连接；`/status` 返回字段如需变化另走 docs PR。
 
 ## 5. 错误处理
 
-中继本地错误使用 OpenAI 风格错误信封（供 ST 解析）：`{ error: { code, message } }`，HTTP 状态与固定文案（`relay_*` code 名称待拍板，先作为草案）。上游状态映射如下（不读取/不回显上游正文；`Retry-After` 仅在网关给出且为安全数值时透传）：
+中继本地错误使用 OpenAI 风格错误信封（供 ST 解析）：`{ error: { code, message } }`，HTTP 状态与固定文案（`relay_*` code 名称已按 `docs/api/api.md` 登记）。上游状态映射如下（不读取/不回显上游正文；`Retry-After` 仅在网关给出且为安全数值时透传）：
 
 | 场景 | 状态 | code（草案） | 说明 |
 |---|---|---|---|
@@ -441,14 +441,14 @@ P0 目标是让只有 `anthropic` / `responses` 面的文本模型完成正常�
 - **曲线兼容性**：各适配器只承诺测试覆盖的字段/事件；上游/网关新增事件类型或字段默认忽略/拒绝，不在未核实前透传。
 - **ST 版本**：本稿做 1.19.1 源码核对与既有 1.17.0 结论复用，未加载运行；不得写支持未实测版本。
 
-## 7. 插件内部契约变更（待 docs PR）
+## 7. 插件内部契约变更（已在本地分支登记）
 
-以下变更属于插件内部 API/行为，需先改 `docs/api/api.md`（v0.5，现有 13 条路由，含已实现的 model-health 契约）并登记 `docs/api/api-changelog.md`：
+以下为设计阶段列出的变更清单；已按该清单在本地分支更新 `docs/api/api.md` 与 `docs/api/api-changelog.md`（当前 v0.24+，尚未合入 main），原「待 docs PR」状态已完成：
 
-1. 现有受保护 `GET /status` 增加可选 `relay` 字段（草案 `{ base_url, faces }`，形状待拍板）；`faces` 为服务端求出的**非 chat** 已验证/已挂载适配器与中继可用性的交集（不含 `chat`），不返回网关 key、relay credential、绑定凭据或指纹。不新增 `/relay-info`；`/status.protocols` 维持现状。
+1. 现有受保护 `GET /status` 增加可选 `relay` 字段（`{ base_url, faces, listening }`，已按契约登记）；`faces` 为服务端求出的**非 chat** 已验证/已挂载适配器与中继可用性的交集（不含 `chat`），不返回网关 key、relay credential、绑定凭据或指纹。不新增 `/relay-info`；`/status.protocols` 维持现状。
 2. 新增受保护的 `POST /relay-sync`：必须执行 ST 登录态、`assertAllowedHost` 与 `assertSameOrigin`（与其他写路由一致，不只依赖 ST CSRF）；是 relay credential 唯一对外 HTTP 写路由，`init()` 启动轮换复用同一内部写入协议。服务端按模型可见面求值 face/target ∈ `VERIFIED_FACES`（`responses` 需网关挂载门控），从编译期常量与已落盘 pending/active 生成 `base_url/face`，不接受请求体 URL/face/凭据；按 §4.3 校验绑定存在、settings 可读且 `custom_model` 仍可见并声明该 pending face（prepare 后变更则拒绝）、`custom_url` 精确等于 pending target/active base、active `api_key_custom` 为空或插件自有且无非插件条目后，走 pending 落盘、新铸 credential、secret 后写并读回、清理所有其他插件条目并读回、更新 active 指纹、确认后激活内存映射的顺序；重复调用已一致则幂等，否则原子替换每绑定唯一活跃映射、旧 token 立即失效；并发按用户锁串行；响应不回显凭据；不匹配/模式不明/未验证 face 拒绝且不写；partial/失败撤销旧映射、保留 pending 供清理/重试，不激活新映射。
 3. `POST /apply-model`：非 chat 面仅做 prepare——服务端经当前绑定 `login_credential` 调 `/api/plugin/me/models`（或严格校验短期缓存）核对 `model` 可见及 `protocol_faces`，再从模型可见面 ∩ `VERIFIED_FACES` ∩ 中继可用面（`responses` 加网关挂载门控）求值 face，验证中继已绑定、settings 可读、无自定义注入、`custom_prompt_post_processing` 未启用、前置态为空或插件自有、不存在未清理的旧 `pending`（有则拒绝），模型查询/解析失败 fail-closed；`base_url/face` 只来自服务端常量/求值，不接受请求方 URL/face；写 `relay_ownership.pending`，不写 `api_key_custom`，不校验当前 URL 等于目标。第三方 URL/非插件 secret 条目或无非 chat 已启用 face 时直接拒绝；UI 持久化 URL 后统一调 `/relay-sync` 提交。chat 面 `/apply-model` 写网关 key（并删除 relay 条目/撤销映射）前必须 settings 可读且证明 chat 网关模式（`custom_url` 精确等于网关 base、无 `relay_ownership`）；settings 不可读/模式不明/中继未绑定成功一律 fail-closed，不再沿用 v3 `readCustomUrl() === null` 放行。清理结果按操作 postcondition 校验（见 §4.3），不要求 no-write 清理路径 active 等于网关 key。
-4. 绑定信封扩展单一 `relay_ownership` 记录（schema/字段名/历史上限待拍板）：`base_url/face`、`active`（relay credential SHA-256 指纹）、可选 `pending`（`target_base_url/face`、可选 `new_fingerprint`）、可选 `history`（历史 relay 指纹）；**raw relay credential 只允许存 ST `api_key_custom` active 条目，信封只存指纹，不存明文**；`custom_keys` 仍仅管理 chat 网关 key（raw 值、≤8）。`binding-store.js` 的 parse/serialize 与 `secrets-binding.js` 的归属清理、按指纹/条目 id 删除、写入读回校验、`refreshKey`、`retryCustomSync` 同步适配；**所有信封重序列化路径（`backfillAuthGeneration`、`writeBinding`、`refreshKey`、`writeCustomSourceKey` 及回滚）必须保留既有 `relay_ownership`**；`writeBinding` 同账号同 key 重连保留，换账号/换 key 先按旧信封清理插件网关 key 与 relay 条目、新信封不继承；active/pending 并存按 URL 精确匹配决定当前归属，URL 均不匹配按 stale 清理；启动恢复只把旧指纹用于识别/删除，始终新铸本进程凭据、绝不激活历史或失败写入的凭据；用户自有值绝不触碰、不持久化。
+4. 绑定信封扩展单一 `relay_ownership` 记录（schema/字段名/历史上限已按契约登记）：`base_url/face`、`active`（relay credential SHA-256 指纹）、可选 `pending`（`target_base_url/face`、可选 `new_fingerprint`）、可选 `history`（历史 relay 指纹）；**raw relay credential 只允许存 ST `api_key_custom` active 条目，信封只存指纹，不存明文**；`custom_keys` 仍仅管理 chat 网关 key（raw 值、≤8）。`binding-store.js` 的 parse/serialize 与 `secrets-binding.js` 的归属清理、按指纹/条目 id 删除、写入读回校验、`refreshKey`、`retryCustomSync` 同步适配；**所有信封重序列化路径（`backfillAuthGeneration`、`writeBinding`、`refreshKey`、`writeCustomSourceKey` 及回滚）必须保留既有 `relay_ownership`**；`writeBinding` 同账号同 key 重连保留，换账号/换 key 先按旧信封清理插件网关 key 与 relay 条目、新信封不继承；active/pending 并存按 URL 精确匹配决定当前归属，URL 均不匹配按 stale 清理；启动恢复只把旧指纹用于识别/删除，始终新铸本进程凭据、绝不激活历史或失败写入的凭据；用户自有值绝不触碰、不持久化。
 5. `GET /status` 探活、Custom 同步、`/apply-model`、`refreshKey`、`retryCustomSync`、`/release-custom-key`、`/logout` 与失效清理按 §4.3 的统一 `relay_ownership` + `custom_keys` 归属规则识别插件自有 Custom URL/值，并按 §4.3 操作 postcondition 读回校验：非 chat 删除插件自有网关 key 与旧 relay 条目、确认只剩当前 active relay credential；chat/清理路径不要求 active == 网关 key；任何 gateway-key 写入（含 chat `/apply-model`、`refreshKey`/`retryCustomSync`）要求 settings 可读且证明 chat 模式，否则 fail-closed；`/release-custom-key` 无条件撤销映射并清理插件自有条目（仅 URL 精确匹配插件 relay 目标时清 URL）；`settings.json` 服务端写入需原子读-改-写保留无关字段，写失败仍继续撤销/删 secret；保留用户第三方 URL/值不动；`/status.protocols` 维持现状。
 6. 模型可选择条件：`protocol_faces` 含 `chat` → `chat`；否则 `protocol_faces ∩ status.relay.faces`（`status.relay.faces` 仅非 chat 已验证/已挂载且中继可用的面）；chat 不依赖中继。UI 不单独读取 `VERIFIED_FACES`；未落地/未验证面仍禁用；服务端在 `/apply-model`、`/relay-sync`、中继路由强制同一门控；不改变“selectable ≠ connectable”。
 7. 新增中继端点族（非 ST 插件路由，不挂 `/api/plugins`，不写入插件内部 API 路由表；在 README/DEPLOYMENT/设计稿说明）：`POST /<face>/v1/chat/completions`、`GET /<face>/v1/models`，仅 `127.0.0.1` 固定编译期端口；仅接受 `VERIFIED_FACES` 内且满足网关挂载门控的 face；中继模型列表调用 `https://gateway.apercus.ai/api/plugin/me/models`，不新增数据面目录路径。
@@ -522,11 +522,11 @@ P0 目标是让只有 `anthropic` / `responses` 面的文本模型完成正常�
 10. **合规前置**：Phase 0 必须先修订 `AGENTS.md` 规则 1（relay credential carve-out）/3/4、固定目标（含回环监听/目标）、身份、协议声明（服务端强制）、封闭信封字段表、settings.json 写面与部署前置，再进入实现；`responses` 依赖网关挂载确认（当前契约为契约先行、实现批未挂载）。
 11. **已知行为**：ST 默认作者注/世界书 system 注入在非 chat P0 会 400，UI 警告并纳入门控；memory 检索/工具在 P0 不可用；`custom_prompt_post_processing` 非 NONE 拒绝；ST 条件附带的 `seed`、`reasoning_effort`、`verbosity`、`logprobs` 等 P0 固定拒绝，UI/门控覆盖；清理失败或用户添加非插件条目时存在用户 key/插件网关 key 泄露到被占端口残余，不作绝对无泄露承诺。
 
-### 待拍板（实现前/契约 PR 定稿）
+### 设计阶段待拍板项（已定稿，以 `docs/api/api.md` 与实现为准）
 
-- 固定回环端口号（草案 `17861`）。
-- `relay_ownership` 精确 schema、字段名、`history` 上限与迁移格式。
-- `GET /status` 的 `relay` 字段精确形状与错误/失败表示。
-- `relay_*` 错误码命名与固定文案（§5 表为草案）。
-- `VERIFIED_FACES` 常量/文件位置与门控记录文件名（草案 `docs/three-protocol-send-st-gate.md`）。
-- 是否在 P1 支持第三方 Custom 配置直接切入（P0 明确不支持）。
+- 固定回环端口号：`17861`（编译期常量，已登记）。
+- `relay_ownership` 精确 schema、字段名、`history` 上限与迁移格式：已定稿并实现（见 `binding-store.js` 与 API 契约）。
+- `GET /status` 的 `relay` 字段精确形状：`{ base_url, faces, listening }`（已登记）。
+- `relay_*` 错误码命名与固定文案：已按 `docs/api/api.md` 登记。
+- `VERIFIED_FACES` 常量/文件位置：编译期常量且当前为空，待真实 ST 门控证据；门控记录见 `docs/three-protocol-send-st-gate.md`。
+- 第三方 Custom 配置直接切入：P0 明确不支持，留待 P1 决策。

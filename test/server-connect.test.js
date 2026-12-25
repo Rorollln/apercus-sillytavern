@@ -1019,6 +1019,10 @@ test('plan 401 refreshes the envelope and the plugin-owned Custom key through th
         const adapter = createSecretBindingAdapter({
             stRoot: 'x',
             secretManagerLoader: async () => Manager,
+            settingsStateReader: async () => ({
+                readable: true, customUrl: 'https://api.apercus.ai/v1', customModel: '',
+                customPromptPostProcessing: 'NONE', postProcessingNone: true, customInjectionEmpty: true,
+            }),
         });
         const gateway = makeGateway();
         let calls = 0;
@@ -1096,6 +1100,10 @@ test('H3: /status self-heals a new envelope with an old plugin Custom value (rea
     const adapter = createSecretBindingAdapter({
         stRoot: 'x',
         secretManagerLoader: async () => Manager,
+        settingsStateReader: async () => ({
+            readable: true, customUrl: 'https://api.apercus.ai/v1', customModel: '',
+            customPromptPostProcessing: 'NONE', postProcessingNone: true, customInjectionEmpty: true,
+        }),
     });
     // data plane 401 → me/key 返回 NEW_KEY → 刷新信封；Custom 同步第一次失败。
     let dataCalls = 0;
@@ -1598,6 +1606,10 @@ test('login probe compares me/key with the envelope and refreshes it plus the pl
     const adapter = createSecretBindingAdapter({
         stRoot: 'x',
         secretManagerLoader: async () => Manager,
+        settingsStateReader: async () => ({
+            readable: true, customUrl: 'https://api.apercus.ai/v1', customModel: '',
+            customPromptPostProcessing: 'NONE', postProcessingNone: true, customInjectionEmpty: true,
+        }),
     });
     const gateway = makeGateway();
     // makeGateway 的 fetchMeKey 默认返回 NEW_KEY（与信封 BINDING_KEY 不同）。
