@@ -1,6 +1,6 @@
 # 三协议发送设计稿（chat / responses / anthropic）——最终选型 v1.1
 
-**状态：最终选型，已在本地分支实现（未验收、未生产启用）。** 本稿为历史设计稿；阶段 0 的 `AGENTS.md` 硬边界修订与插件内部契约已在本分支登记（`docs/api/api.md` 当前 v0.25+），实现与回归测试本地完成，待 C1/C2/C3 与真实 ST 门控验收。未定字段、端口与错误码以「待拍板」标注，见 §9。
+**状态：最终选型，已在本地分支实现（未验收、未生产启用）。** 本稿为历史设计稿；阶段 0 的 `AGENTS.md` 硬边界修订与插件内部契约已在本分支登记（`docs/api/api.md` 当前 v0.40），实现与回归测试本地完成，待 C1/C2/C3 与真实 ST 门控验收。未定字段、端口与错误码以「待拍板」标注，见 §9。
 
 ## 0. 最终决定（先看这里）
 
@@ -18,14 +18,14 @@
 
 ### 1.1 实现基线
 
-当前 `main` 为 `4471f20`（`upstream/main`，含 v3 连接/查询实现、model-health 与退出登录并发修复，以及 v0.5 契约文档对齐），不再是最初的未接通骨架；旧 `84b41e2` 中的 `gw.apercus.ai` / `/api/user/balance` 常量已被替换。**本稿以 `main`（`4471f20`）为后续实现基线**，实际连接代码在：
+设计稿基线 `main` 为 `4471f20`（含 v3 连接/查询实现、model-health 与退出登录并发修复，以及 v0.5 契约文档对齐），不再是最初的未接通骨架；旧 `84b41e2` 中的 `gw.apercus.ai` / `/api/user/balance` 常量已被替换。**本稿以 `main`（`4471f20`）为设计基线**；实现分支已合并后续 `main`（`86a9484`，含 #16 B2 返工），实际连接代码在：
 
 - `server/gateway-client.js`：连接域与查询面客户端；`PORTAL_ORIGIN = https://gateway.apercus.ai`，使用固定 `/api/connect/requests`、`/api/connect/requests/poll`、`/api/plugin/me`、`/api/plugin/me/keys`、`/api/plugin/me/key`、`/api/plugin/me/models`、`/api/plugin/me/model-health`、`/api/plugin/me/balance`、`/api/plugin/me/account-summary`、`/api/plugin/logout`。
 - `server/core.js`：`DATA_ORIGIN = https://api.apercus.ai`、`GATEWAY_CUSTOM_BASE_URL = https://api.apercus.ai/v1`；`/apply-model`、`/plan`、`/status`、`/connect`、`/logout` 等路由。
 - `server/secrets-binding.js`、`server/binding-store.js`：`apercus_gateway` 信封、`api_key_custom` 写入、`custom_keys` 归属、key 刷新与清理。
 - `ui/index.js`、`ui/logic.mjs`：模型选择、`custom_url`/`custom_model` 写入与回滚、预设切换清理、状态展示。
 
-补充核对（`4471f20`）：`docs/api/api.md` v0.5 已把 `GET /model-health` 标为已实现（#13，`dc24b84`），并登记 `/plan` “不设超时、不自动重试”为契约先行（返工 PR 合入前现行实现仍按 v0.4 行为，可能返回 504 `upstream_timeout`）；本设计不依赖 `/plan` 的该变更，只把 `/model-health` 当作既有查询面复用。
+补充核对（`4471f20`）：`docs/api/api.md` v0.5 已把 `GET /model-health` 标为已实现（#13，`dc24b84`），并登记 `/plan` “不设超时、不自动重试”为契约先行；后续 #16 已合入主线（`86a9484`），`/plan` 不设超时、不自动重试及一次性返回节名单与分层已实现，本实现已合并该变更。
 
 设计稿若与 v3 实际代码不一致，以“网关契约 + v3 现有连接实现”为准；插件内部契约变更先走 docs PR 登记。
 
@@ -468,7 +468,7 @@ P0 目标是让只有 `anthropic` / `responses` 面的文本模型完成正常�
 
 ### 阶段 0：确认、契约与部署前置
 
-- 先提交 `AGENTS.md` 硬边界修订（§7.8，覆盖规则 1 的 relay credential carve-out、规则 3/4、固定目标含回环监听/目标、身份、协议声明、信封封闭字段表含 `auth_generation`、settings.json 写面与部署前置），再提交插件内部契约 docs PR（§7 的 1–7 项）；两项合入后再进入实现。实现基于 `main`（`4471f20`）新开功能分支，不在旧 `84b41e2` 骨架上重复造连接层。
+- 先提交 `AGENTS.md` 硬边界修订（§7.8，覆盖规则 1 的 relay credential carve-out、规则 3/4、固定目标含回环监听/目标、身份、协议声明、信封封闭字段表含 `auth_generation`、settings.json 写面与部署前置），再提交插件内部契约 docs PR（§7 的 1–7 项）；两项合入后再进入实现。实现基于 `main`（`4471f20`）新开功能分支并合并后续 `main`（`86a9484`，含 #16），不在旧 `84b41e2` 骨架上重复造连接层。
 - 确认部署前置检查单（ST 访问认证/可信反代、`hostWhitelist`、CSRF、`requestProxy.bypass` 含 loopback、私有地址白名单含 loopback、`allowKeysExposure: false`、ST 日志级别/日志访问、`enableUserAccounts`）；`requestProxy`/私有地址/`allowKeysExposure`/日志项不写配置探测代码，按 §6.2 作为人工检查与真实 ST 门控项。
 - 与 Gateway 仓库核对 `POST /v1/responses` 是否已挂载并有目标模型；当前最新 `main` 为 v1.30 契约先行、实现批未挂载（未部署前返回 404），未挂载时阶段 1B 首个可交付面为 `anthropic`，responses 保持禁用并记录跨仓库依赖。
 - **真实 ST 门控执行约定**：由用户/维护者在隔离 ST 实例执行（agent 不修改用户 ST 安装；仅当用户明确指定测试实例并授权时按授权执行）；结果记录到 `docs/three-protocol-send-st-gate.md`（文件名实现时定稿）；代码使用单一编译期常量 `VERIFIED_FACES`（初始为空），只有已记录通过的 face 才加入，未通过/未验证 face 在 **UI 与服务端** 都不可用。**门控启动方式**：在隔离门控分支/测试构建中临时把待测 face 放入 `VERIFIED_FACES` 以完成端到端验证（仅改编译期常量，不支持运行期参数/环境变量/请求覆盖，该临时值不得合入主分支）；门控通过并记录后，正式 PR 才把已通过 face 加入 `VERIFIED_FACES`。
