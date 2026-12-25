@@ -149,6 +149,28 @@ function anthropicStreamText() {
     ].join('');
 }
 
+function responsesStreamText() {
+    return [
+        'event: response.created\n',
+        `data: ${JSON.stringify({
+            type: 'response.created',
+            response: { id: 'resp_s1', model: 'gpt-stream', created_at: 1710000000, status: 'in_progress' },
+        })}\n\n`,
+        'event: response.output_text.delta\n',
+        `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: '你' })}\n\n`,
+        'event: response.output_text.delta\n',
+        `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: '好' })}\n\n`,
+        'event: response.completed\n',
+        `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+                id: 'resp_s1', model: 'gpt-stream', created_at: 1710000000, status: 'completed',
+                usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+            },
+        })}\n\n`,
+    ].join('');
+}
+
 async function setup(options) {
     const opts = options || {};
     const port = await freePort();
@@ -193,12 +215,10 @@ async function setup(options) {
             };
         },
     };
-    const runtime = createRelayRuntime({
+    const runtimeOptions = {
         port,
         fetchImpl,
         gatewayClient,
-        verifiedFaces: opts.verifiedFaces || ['anthropic', 'responses'],
-        responsesMounted: opts.responsesMounted === undefined ? true : opts.responsesMounted,
         maxConcurrent: opts.maxConcurrent,
         maxRequestBytes: opts.maxRequestBytes,
         maxNonStreamBytes: opts.maxNonStreamBytes,
@@ -210,7 +230,12 @@ async function setup(options) {
         readSettingsState: opts.readSettingsState,
         onUpstreamUnauthorized: opts.onUpstreamUnauthorized,
         onLoginUnauthorized: opts.onLoginUnauthorized,
-    });
+    };
+    if (opts.defaultGates !== true) {
+        runtimeOptions.verifiedFaces = opts.verifiedFaces || ['anthropic', 'responses'];
+        runtimeOptions.responsesMounted = opts.responsesMounted === undefined ? true : opts.responsesMounted;
+    }
+    const runtime = createRelayRuntime(runtimeOptions);
     const started = await runtime.start();
     assert.equal(started.ok, true);
     return {
@@ -445,6 +470,34 @@ test('valid requests use fixed upstream URL/headers and current binding key with
     }
 });
 
+test('default build keeps all non-chat faces disabled at runtime', async () => {
+    const ctx = await setup({ defaultGates: true });
+    try {
+        assert.deepEqual(ctx.runtime.getUsableFaces(), []);
+        const activated = ctx.runtime.activate({
+            directories: { root: '/u/alice' },
+            rawCredential: ctx.credential,
+            face: 'anthropic',
+            baseUrl: ctx.baseUrl('anthropic'),
+            loginCredential: ctx.record.loginCredential,
+            authGeneration: ctx.record.authGeneration,
+        });
+        assert.equal(activated, false);
+        for (const face of ['anthropic', 'responses']) {
+            const res = await httpRequest(ctx.port, {
+                method: 'POST', path: `/${face}/v1/chat/completions`,
+                headers: { Authorization: `Bearer ${ctx.credential}` },
+                body: { model: 'claude-x', messages: [{ role: 'user', content: 'hi' }], max_tokens: 8 },
+            });
+            assert.equal(res.status, 404, face);
+            assert.equal(errorCode(res), 'relay_not_found', face);
+        }
+        assert.equal(ctx.fetchCalls.length, 0);
+    } finally {
+        await ctx.runtime.stop();
+    }
+});
+
 test('responses face uses fixed /v1/responses path and translates non-stream response', async () => {
     const ctx = await setup();
     ctx.activate('responses');
@@ -460,6 +513,70 @@ test('responses face uses fixed /v1/responses path and translates non-stream res
         const upstream = JSON.parse(ctx.fetchCalls[0].init.body);
         assert.equal(upstream.store, false);
         assert.equal(upstream.model, 'gpt-x');
+    } finally {
+        await ctx.runtime.stop();
+    }
+});
+
+test('responses streaming translates SSE to chat chunks and finishes with [DONE]', async () => {
+    const ctx = await setup({
+        fetchImpl: async (url, init) => {
+            assert.equal(String(url), 'https://api.apercus.ai/v1/responses');
+            const upstream = JSON.parse(init.body);
+            assert.equal(upstream.stream, true);
+            assert.equal(upstream.store, false);
+            return sseFromChunks(responsesStreamText().match(/[\s\S]{1,13}/g) || []);
+        },
+    });
+    ctx.activate('responses');
+    try {
+        const res = await httpRequest(ctx.port, {
+            method: 'POST', path: '/responses/v1/chat/completions',
+            headers: { Authorization: `Bearer ${ctx.credential}` },
+            body: {
+                model: 'gpt-x',
+                messages: [{ role: 'user', content: 'hi' }],
+                max_tokens: 8,
+                stream: true,
+            },
+        });
+        assert.equal(res.status, 200);
+        assert.match(res.headers['content-type'], /^text\/event-stream/);
+        assert.ok(res.body.includes('"content":"你"'));
+        assert.ok(res.body.includes('"content":"好"'));
+        assert.ok(res.body.includes('"finish_reason":"stop"'));
+        assert.ok(res.body.includes('"prompt_tokens":5'));
+        assert.ok(res.body.includes('"completion_tokens":2'));
+        assert.ok(res.body.includes('data: [DONE]'));
+        assert.equal(res.body.includes(ctx.credential), false);
+    } finally {
+        await ctx.runtime.stop();
+    }
+});
+
+test('anthropic streaming tolerates keepalive ping after terminal event', async () => {
+    const ctx = await setup({
+        fetchImpl: async () => sseResponse(
+            anthropicStreamText() + 'event: ping\ndata: {"type":"ping"}\n\n',
+        ),
+    });
+    ctx.activate('anthropic');
+    try {
+        const res = await httpRequest(ctx.port, {
+            method: 'POST', path: '/anthropic/v1/chat/completions',
+            headers: { Authorization: `Bearer ${ctx.credential}` },
+            body: {
+                model: 'claude-x',
+                messages: [{ role: 'user', content: 'hi' }],
+                max_tokens: 8,
+                stream: true,
+            },
+        });
+        assert.equal(res.status, 200);
+        assert.ok(res.body.includes('"content":"你好"'));
+        assert.ok(res.body.includes('"finish_reason":"stop"'));
+        assert.ok(res.body.includes('data: [DONE]'));
+        assert.equal(res.body.includes('relay_stream_failed'), false);
     } finally {
         await ctx.runtime.stop();
     }

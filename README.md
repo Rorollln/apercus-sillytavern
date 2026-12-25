@@ -19,7 +19,7 @@
 | 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。一次调用同时出节名单与分层；预设设置与条目内容**原样**发送到 `api.apercus.ai`（不脱敏，预设里不要放凭据）；`/plan` 不设超时、不自动重试 |
 | 上下文计量 | 已实现（stub） | 发送时/面板打开时估算；上限按 ST 聊天补全设置（1.17.0 口径） |
 | Key 保存 / 凭据交付 | 已交付（本地实机） | 仅经网关连接交付；本地实例已写入 `apercus_gateway` 信封，Custom 源使用当前 key；不提供手填 key、共享 key 或任何替代入口 |
-| 原生协议适配 | 已实现但禁用（待真实 ST 门控） | `anthropic` / `responses` 原生适配器与固定回环中继（`127.0.0.1:17861`）已本地落地，但尚未通过真实 SillyTavern 门控，编译期 `VERIFIED_FACES` 为空，当前均禁用；选择模型不代表可连接 |
+| 原生协议适配 | 已实现但禁用（待网关批准与真实 ST 门控） | `anthropic` / `responses` 原生适配器与固定回环中继（`127.0.0.1:17861`）已本地落地，但网关尚未正式批准并交付 relay credential 凭据类型、尚未通过真实 SillyTavern 门控，编译期 `VERIFIED_FACES` 为空，当前均禁用；启动阶段只清理与撤销归属、不签发新凭据；选择模型不代表可连接 |
 | 自动更新 / 下载 loader | 未实现 | 本版没有 updater 或下载安装器 |
 
 不要把 `GET /status` 的 200 理解为登录成功：`connected` 恒为 `false`，三个协议面均为 `false`。「已授权」与「已连接」分层——已连接只在酒馆报告连接成功后显示。
@@ -128,7 +128,7 @@ Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用
 
 ### 协议声明
 
-UI 状态栏声明 `chat`、`anthropic`、`responses` 三个协议面。`anthropic` / `responses` 适配器与固定回环中继（`127.0.0.1:17861`）已实现，但**尚未通过真实 SillyTavern 门控**，编译期 `VERIFIED_FACES` 为空，当前均禁用：
+UI 状态栏声明 `chat`、`anthropic`、`responses` 三个协议面。`anthropic` / `responses` 适配器与固定回环中继（`127.0.0.1:17861`）已实现，但网关尚未正式批准并交付 relay credential 凭据类型、**尚未通过真实 SillyTavern 门控**，编译期 `VERIFIED_FACES` 为空，当前均禁用；启动阶段只做清理与归属撤销，不签发 relay credential，`POST /relay-sync` 是唯一签发路径：
 
 - `chat`：唯一可用协议面；仍需服务端绑定和已核实适配，当前不可连接；
 - `anthropic`：适配器已落地但未通过真实 ST 门控，明确禁用；

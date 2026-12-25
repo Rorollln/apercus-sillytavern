@@ -1,6 +1,7 @@
 'use strict';
 
-// 启动归属核对/清理/轮换：分支矩阵与真实 secrets-binding 适配器集成。
+// 启动归属清理：只做清理与归属撤销，不签发 relay credential、不激活映射；
+// 分支矩阵与真实 secrets-binding 适配器集成。
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -62,7 +63,6 @@ function makeFake(options) {
         cleanups: [],
         pendingCleared: [],
         clearUrlError: false,
-        writeFail: false,
         cleanupFail: false,
     };
     const adapter = {
@@ -96,19 +96,7 @@ function makeFake(options) {
         },
         async writeRelayCredential(directories, opts) {
             events.writes.push(opts);
-            if (events.writeFail) return { ok: false, reason: 'store_failed', partial: true };
-            const record = {
-                ...state.record,
-                relayOwnership: {
-                    baseUrl: opts.targetBaseUrl,
-                    face: opts.face,
-                    active: sha256(opts.rawCredential),
-                    pending: null,
-                    history: [],
-                },
-            };
-            state.record = record;
-            return { ok: true, record, ownership: record.relayOwnership };
+            throw new Error('startup must not issue relay credentials');
         },
         async clearRelayPendingOwnership() {
             events.pendingCleared.push(true);
@@ -128,7 +116,7 @@ function makeFake(options) {
         getUsableFaces: () => (state.faces ? state.faces.slice() : ['anthropic', 'responses']),
         activate(params) {
             events.activations.push(params);
-            return state.activateOk !== false;
+            return true;
         },
         revokeRoot(root) {
             events.revokes.push(root);
@@ -139,25 +127,20 @@ function makeFake(options) {
 
 const DIRS = { root: '/u/alice' };
 
-function fakeGatewayClient() {
-    return {
-        async fetchModels() {
-            return {
-                items: [{ name: 'claude-x', protocol_faces: ['anthropic', 'responses'] }],
-            };
-        },
-    };
-}
-
 function runReconcile(options) {
     return runStartupRelayReconcile({
-        gatewayClient: fakeGatewayClient(),
-        ...options,
+        adapter: options.adapter,
+        runtime: options.runtime,
+        listUserDirectories: options.listUserDirectories || (async () => [DIRS]),
+        ...(options.perRootReady ? { perRootReady: options.perRootReady } : {}),
+        ...(options.isStopped ? { isStopped: options.isStopped } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.gatewayClient ? { gatewayClient: options.gatewayClient } : {}),
     });
 }
 
-test('startup skips cleanly on missing/listing failures and users without relay ownership', async () => {
-    const { adapter, runtime, events } = makeFake({});
+test('startup skips cleanly on missing/listing failures, aborted signal and users without relay ownership', async () => {
+    const { adapter, runtime } = makeFake({});
     assert.deepEqual(await runReconcile({
         adapter,
         runtime,
@@ -167,6 +150,14 @@ test('startup skips cleanly on missing/listing failures and users without relay 
         adapter,
         runtime,
         listUserDirectories: async () => 'nope',
+    }), { users: 0, rotated: 0, cleaned: 0, skipped: true, failed: 0 });
+    const aborted = new AbortController();
+    aborted.abort();
+    assert.deepEqual(await runReconcile({
+        adapter,
+        runtime,
+        signal: aborted.signal,
+        listUserDirectories: async () => [DIRS],
     }), { users: 0, rotated: 0, cleaned: 0, skipped: true, failed: 0 });
 
     const noRelay = makeFake({});
@@ -181,23 +172,117 @@ test('startup skips cleanly on missing/listing failures and users without relay 
     assert.equal(result.cleaned, 0);
     assert.equal(result.failed, 0);
     assert.equal(noRelay.events.writes.length, 0);
-    assert.equal(events.revokes.length, 0);
+    assert.equal(noRelay.events.activations.length, 0);
 });
 
-test('startup with relay not listening fails closed: revoke, clear matching URL, clean artifacts', async () => {
-    const { state, adapter, runtime, events } = makeFake({ listening: false });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.failed, 1);
-    assert.equal(result.rotated, 0);
+test('startup cleans active mapping without issuing or activating relay credentials', async () => {
+    const { state, adapter, runtime, events } = makeFake({});
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 1, skipped: 0, failed: 0 });
     assert.deepEqual(events.revokes, ['/u/alice']);
     assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE]]);
     assert.equal(events.cleanups.length, 1);
     assert.equal(events.cleanups[0].opts.clearUrl, false);
     assert.equal(events.cleanups[0].opts.clearOwnership, true);
+    assert.equal(events.writes.length, 0, 'startup must not issue a relay credential');
+    assert.equal(events.activations.length, 0, 'startup must not activate a mapping');
+    assert.equal(state.settings.customUrl, '');
+    assert.equal(state.record.relayOwnership, null);
+});
+
+test('startup cleans pending target without issuing credentials', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: [],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: null,
+                face: null,
+                active: null,
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: RESPONSES_BASE },
+    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.equal(result.cleaned, 1);
+    assert.equal(result.failed, 0);
+    assert.deepEqual(events.clearUrls, [[RESPONSES_BASE]]);
+    assert.equal(events.cleanups.length, 1);
+    assert.equal(events.writes.length, 0);
+    assert.equal(events.activations.length, 0);
+    assert.equal(state.settings.customUrl, '');
+    assert.equal(state.record.relayOwnership, null);
+});
+
+test('startup cleans active+pending ownership including committed pending fingerprint', async () => {
+    const pendingRaw = 'P'.repeat(43);
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: [],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: ANTHROPIC_BASE,
+                face: 'anthropic',
+                active: sha256('A'.repeat(43)),
+                pending: {
+                    targetBaseUrl: RESPONSES_BASE,
+                    face: 'responses',
+                    newFingerprint: sha256(pendingRaw),
+                },
+            }),
+        },
+        settings: { readable: true, customUrl: ANTHROPIC_BASE },
+    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.equal(result.cleaned, 1);
+    assert.equal(result.failed, 0);
+    assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE, RESPONSES_BASE]]);
+    assert.equal(events.cleanups.length, 1);
+    assert.equal(events.cleanups[0].opts.clearOwnership, true);
+    assert.equal(events.writes.length, 0);
+    assert.equal(events.activations.length, 0);
+    assert.equal(state.record.relayOwnership, null);
+});
+
+test('startup cleanup does not call model catalog or depend on relay preconditions', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        settings: { readable: true, customUrl: ANTHROPIC_BASE, customInjectionEmpty: false },
+    });
+    let catalogCalls = 0;
+    const result = await runReconcile({
+        adapter,
+        runtime,
+        gatewayClient: {
+            async fetchModels() {
+                catalogCalls += 1;
+                throw new Error('startup must not query model catalog');
+            },
+        },
+    });
+    assert.equal(result.cleaned, 1);
+    assert.equal(result.failed, 0);
+    assert.equal(catalogCalls, 0);
+    assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE]]);
+    assert.equal(events.writes.length, 0);
+    assert.equal(events.activations.length, 0);
+    assert.equal(state.record.relayOwnership, null);
+});
+
+test('startup with relay not listening still cleans and does not report failure', async () => {
+    const { state, adapter, runtime, events } = makeFake({ listening: false });
+    const result = await runReconcile({ adapter, runtime });
+    assert.equal(result.cleaned, 1);
+    assert.equal(result.failed, 0);
+    assert.deepEqual(events.revokes, ['/u/alice']);
+    assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE]]);
+    assert.equal(events.cleanups.length, 1);
     assert.equal(events.writes.length, 0);
     assert.equal(events.activations.length, 0);
     assert.equal(state.record.relayOwnership, null);
@@ -209,11 +294,7 @@ test('startup with unreadable settings keeps relay ownership and cleans plugin a
             listening,
             settings: { readable: false },
         });
-        const result = await runReconcile({
-            adapter,
-            runtime,
-            listUserDirectories: async () => [DIRS],
-        });
+        const result = await runReconcile({ adapter, runtime });
         assert.equal(result.failed, 1, `listening=${listening}`);
         assert.equal(events.clearUrls.length, 0);
         assert.equal(events.cleanups.length, 1);
@@ -328,75 +409,7 @@ test('startup unreadable settings retains ownership and cleans up on later retry
     }
 });
 
-test('startup rotates pending target with requirePending and activates the new credential', async () => {
-    const { state, adapter, runtime, events } = makeFake({
-        record: {
-            loginCredential: 'cred_login_1',
-            key: 'agw_gateway_key_1',
-            username: 'alice',
-            customKeys: [],
-            authGeneration: 'gen-1',
-            relayOwnership: ownership({
-                baseUrl: null,
-                face: null,
-                active: null,
-                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
-            }),
-        },
-        settings: { readable: true, customUrl: RESPONSES_BASE },
-    });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 1);
-    assert.equal(result.failed, 0);
-    assert.equal(events.writes.length, 1);
-    const write = events.writes[0];
-    assert.equal(write.face, 'responses');
-    assert.equal(write.targetBaseUrl, RESPONSES_BASE);
-    assert.equal(write.requirePending, true);
-    assert.match(write.rawCredential, /^[A-Za-z0-9_-]{43}$/);
-    assert.match(write.attemptId, /^[A-Za-z0-9_-]{22}$/,
-        '启动轮换必须换新接入令牌以作废重启前的旧 attempt');
-    assert.equal(events.activations.length, 1);
-    assert.equal(events.activations[0].rawCredential, write.rawCredential);
-    assert.equal(events.activations[0].face, 'responses');
-    assert.equal(state.record.relayOwnership.active, sha256(write.rawCredential));
-    assert.equal(state.record.relayOwnership.pending, null);
-});
-
-test('startup pending target for unavailable face fails closed', async () => {
-    const { adapter, runtime, events } = makeFake({
-        faces: ['anthropic'],
-        record: {
-            loginCredential: 'cred_login_1',
-            key: 'agw_gateway_key_1',
-            username: 'alice',
-            customKeys: [],
-            authGeneration: 'gen-1',
-            relayOwnership: ownership({
-                baseUrl: null,
-                face: null,
-                active: null,
-                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
-            }),
-        },
-        settings: { readable: true, customUrl: RESPONSES_BASE },
-    });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.failed, 1);
-    assert.equal(events.writes.length, 0);
-    assert.equal(events.revokes.length >= 1, true);
-    assert.deepEqual(events.clearUrls, [[RESPONSES_BASE]]);
-});
-
-test('startup clears stale prepare-only pending without touching settings or secrets', async () => {
+test('startup clears stale prepare-only pending under chat gateway URL without touching settings or secrets', async () => {
     const { state, adapter, runtime, events } = makeFake({
         record: {
             loginCredential: 'cred_login_1',
@@ -413,17 +426,42 @@ test('startup clears stale prepare-only pending without touching settings or sec
         },
         settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
     });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.skipped, 1);
     assert.equal(events.pendingCleared.length, 1);
     assert.equal(events.writes.length, 0);
     assert.equal(events.clearUrls.length, 0);
     assert.equal(events.cleanups.length, 0);
     assert.equal(state.record.relayOwnership, null);
+});
+
+test('startup pending-only fast path re-reads and cleans remaining active ownership', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: [],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: ANTHROPIC_BASE,
+                face: 'anthropic',
+                active: sha256('A'.repeat(43)),
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
+    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 1, skipped: 0, failed: 0 });
+    assert.equal(events.pendingCleared.length, 1);
+    assert.equal(events.clearUrls.length, 0);
+    assert.equal(events.cleanups.length, 1);
+    assert.equal(events.cleanups[0].opts.clearOwnership, true);
+    assert.equal(state.record.relayOwnership, null);
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
+    assert.equal(events.writes.length, 0);
+    assert.equal(events.activations.length, 0);
 });
 
 test('startup cleans plugin Custom artifacts when stale prepare-only pending sits under an unsafe URL', async () => {
@@ -444,11 +482,7 @@ test('startup cleans plugin Custom artifacts when stale prepare-only pending sit
             },
             settings: { readable: true, customUrl },
         });
-        const result = await runReconcile({
-            adapter,
-            runtime,
-            listUserDirectories: async () => [DIRS],
-        });
+        const result = await runReconcile({ adapter, runtime });
         assert.equal(result.cleaned, 1, customUrl);
         assert.equal(events.pendingCleared.length, 0, customUrl);
         assert.equal(events.cleanups.length, 1, customUrl);
@@ -459,172 +493,10 @@ test('startup cleans plugin Custom artifacts when stale prepare-only pending sit
     }
 });
 
-test('startup rotates active mapping and clears stale pending when URL matches active', async () => {
-    const { state, adapter, runtime, events } = makeFake({
-        record: {
-            loginCredential: 'cred_login_1',
-            key: 'agw_gateway_key_1',
-            username: 'alice',
-            customKeys: [],
-            authGeneration: 'gen-1',
-            relayOwnership: ownership({
-                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
-            }),
-        },
-        settings: { readable: true, customUrl: ANTHROPIC_BASE },
-    });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 1);
-    assert.equal(events.pendingCleared.length, 1);
-    assert.equal(events.writes.length, 1);
-    assert.equal(events.writes[0].face, 'anthropic');
-    assert.equal(events.writes[0].requirePending, false);
-    assert.equal(state.record.relayOwnership.face, 'anthropic');
-    assert.equal(state.record.relayOwnership.pending, null);
-});
-
-test('startup active URL rotation preserves pending new_fingerprint until rotation cleanup', async () => {
-    const pendingRaw = 'P'.repeat(43);
-    const { state, adapter, runtime, events } = makeFake({
-        record: {
-            loginCredential: 'cred_login_1',
-            key: 'agw_gateway_key_1',
-            username: 'alice',
-            customKeys: [],
-            authGeneration: 'gen-1',
-            relayOwnership: ownership({
-                baseUrl: ANTHROPIC_BASE,
-                face: 'anthropic',
-                active: sha256('A'.repeat(43)),
-                pending: {
-                    targetBaseUrl: RESPONSES_BASE,
-                    face: 'responses',
-                    newFingerprint: sha256(pendingRaw),
-                },
-            }),
-        },
-        settings: { readable: true, customUrl: ANTHROPIC_BASE },
-    });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 1);
-    assert.equal(result.failed, 0);
-    assert.equal(events.pendingCleared.length, 0, 'pending fingerprint must survive into rotation cleanup');
-    assert.equal(events.writes.length, 1);
-    assert.equal(events.writes[0].face, 'anthropic');
-    assert.equal(events.writes[0].requirePending, false);
-    assert.equal(state.record.relayOwnership.pending, null);
-});
-
-test('startup rotation fails closed when settings preconditions or model face fail', async () => {
-    const badSettings = makeFake({
-        settings: { readable: true, customUrl: ANTHROPIC_BASE, customInjectionEmpty: false },
-    });
-    let result = await runReconcile({
-        adapter: badSettings.adapter,
-        runtime: badSettings.runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 1);
-    assert.equal(badSettings.events.writes.length, 0);
-    assert.equal(badSettings.events.cleanups.length, 1);
-
-    const badModel = makeFake({});
-    result = await runReconcile({
-        adapter: badModel.adapter,
-        runtime: badModel.runtime,
-        gatewayClient: {
-            async fetchModels() {
-                return { items: [{ name: 'claude-x', protocol_faces: ['responses'] }] };
-            },
-        },
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 1);
-    assert.equal(badModel.events.writes.length, 0);
-    assert.equal(badModel.events.activations.length, 0);
-});
-
-test('startup rotation rechecks settings after catalog lookup before writing', async () => {
-    const { state, adapter, runtime, events } = makeFake({});
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        gatewayClient: {
-            async fetchModels() {
-                // 模型目录查询异步期间另一标签页把 URL 改成第三方。
-                state.settings = {
-                    readable: true,
-                    customUrl: 'https://third-party.example/v1',
-                    customModel: 'claude-x',
-                    postProcessingNone: true,
-                    customInjectionEmpty: true,
-                };
-                return { items: [{ name: 'claude-x', protocol_faces: ['anthropic'] }] };
-            },
-        },
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 1);
-    assert.equal(events.writes.length, 0, 'must not write credential after settings drift');
-    assert.equal(events.activations.length, 0);
-    assert.equal(state.settings.customUrl, 'https://third-party.example/v1',
-        'third-party URL must not be touched');
-    assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE]]);
-    assert.equal(events.cleanups.length, 1);
-    assert.equal(events.cleanups[0].opts.clearOwnership, true);
-    assert.equal(state.record.relayOwnership, null);
-});
-
-test('startup rotation rechecks settings after writing and cleans committed credential on drift', async () => {
-    const { state, adapter, runtime, events } = makeFake({});
-    const originalWrite = adapter.writeRelayCredential;
-    adapter.writeRelayCredential = async (directories, opts) => {
-        const written = await originalWrite(directories, opts);
-        // 写入异步窗口内 settings 被改到第三方 URL。
-        state.settings = {
-            readable: true,
-            customUrl: 'https://third-party.example/v1',
-            customModel: 'claude-x',
-            postProcessingNone: true,
-            customInjectionEmpty: true,
-        };
-        return written;
-    };
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 1);
-    assert.equal(events.writes.length, 1);
-    assert.equal(events.activations.length, 0, 'must not activate after post-write drift');
-    assert.equal(state.settings.customUrl, 'https://third-party.example/v1',
-        'third-party URL must not be touched');
-    assert.equal(events.cleanups.length, 1);
-    assert.equal(events.cleanups[0].opts.clearOwnership, true);
-    assert.equal(state.record.relayOwnership, null, 'committed credential ownership must be removed');
-});
-
 test('startup fail-closed keeps relay ownership when URL clear fails', async () => {
     const { state, adapter, runtime, events } = makeFake({ listening: false });
     events.clearUrlError = true;
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.failed, 1);
     assert.equal(events.clearUrls.length, 1);
     assert.equal(events.cleanups.length, 1);
@@ -636,12 +508,9 @@ test('startup cleans stale ownership when URL matches no recorded target', async
     const { state, adapter, runtime, events } = makeFake({
         settings: { readable: true, customUrl: 'https://third-party.example/v1' },
     });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.cleaned, 1);
+    assert.equal(events.clearUrls.length, 0);
     assert.equal(events.cleanups.length, 1);
     assert.equal(events.cleanups[0].opts.clearUrl, false);
     assert.equal(events.cleanups[0].opts.clearOwnership, true);
@@ -667,11 +536,7 @@ test('startup stale ownership cleanup preserves another compiled-in relay target
         },
         settings: { readable: true, customUrl: ANTHROPIC_BASE, customModel: 'claude-x' },
     });
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.cleaned, 1);
     assert.equal(events.clearUrls.length, 0, 'stale ownership must not clear fixed relay targets');
     assert.equal(events.cleanups.length, 1);
@@ -681,24 +546,19 @@ test('startup stale ownership cleanup preserves another compiled-in relay target
     assert.equal(state.settings.customUrl, ANTHROPIC_BASE);
 });
 
-test('startup rotation failure fails closed and keeps latest record for retry when cleanup fails', async () => {
+test('startup cleanup failure fails closed and keeps latest ownership for retry', async () => {
     const { state, adapter, runtime, events } = makeFake({});
-    events.writeFail = true;
     events.cleanupFail = true;
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.failed, 1);
-    assert.equal(result.rotated, 0);
+    assert.equal(result.cleaned, 0);
     assert.equal(events.revokes.length >= 1, true);
     assert.deepEqual(events.clearUrls, [[ANTHROPIC_BASE]]);
     assert.equal(events.cleanups.length, 1);
     assert.notEqual(state.record.relayOwnership, null, 'ownership retained for retry when cleanup fails');
 });
 
-test('startup reconcile integrates with the real secrets-binding adapter', async () => {
+test('startup reconcile integrates with the real secrets-binding adapter and never activates', async () => {
     const rawOld = 'O'.repeat(43);
     const store = {
         apercus_gateway: serializeBindingRecord({
@@ -788,19 +648,15 @@ test('startup reconcile integrates with the real secrets-binding adapter', async
         runtime,
         listUserDirectories: async () => [DIRS],
     });
-    assert.equal(result.rotated, 1);
-    assert.equal(activated.length, 1);
-    const rawNew = activated[0].rawCredential;
-    assert.notEqual(rawNew, rawOld);
+    assert.equal(result.rotated, 0);
+    assert.equal(result.cleaned, 1);
+    assert.equal(activated.length, 0);
     const envelope = parseBindingRecord(store.apercus_gateway);
-    assert.equal(envelope.relayOwnership.active, sha256(rawNew));
-    assert.equal(envelope.relayOwnership.pending, null);
-    assert.equal(store.api_key_custom.length, 1);
-    assert.equal(store.api_key_custom[0].value, rawNew);
-    assert.equal(store.api_key_custom[0].active, true);
+    assert.equal(envelope.relayOwnership, null);
+    assert.equal(store.api_key_custom, undefined, 'plugin relay credential must be removed');
 });
 
-test('startup rotates multiple users with bounded concurrent model catalog fetches', async () => {
+test('startup cleans multiple users without model catalog fetches', async () => {
     const dirsList = Array.from({ length: 8 }, (_, i) => ({ root: `/u/user${i}` }));
     const records = new Map(dirsList.map((dirs, i) => [dirs.root, {
         loginCredential: `cred_login_${i}`,
@@ -823,37 +679,26 @@ test('startup rotates multiple users with bounded concurrent model catalog fetch
                 customInjectionEmpty: true,
             };
         },
-        async writeRelayCredential(dirs, opts) {
+        async clearRelayCustomUrl() {
+            return { ok: true, changed: true, matched: true, readable: true };
+        },
+        async cleanupPluginArtifacts(dirs) {
             const current = records.get(dirs.root);
-            const record = {
-                ...current,
-                relayOwnership: {
-                    baseUrl: opts.targetBaseUrl,
-                    face: opts.face,
-                    active: sha256(opts.rawCredential),
-                    pending: null,
-                    history: [],
-                },
-            };
-            records.set(dirs.root, record);
-            return { ok: true, record, ownership: record.relayOwnership };
+            records.set(dirs.root, { ...current, relayOwnership: null });
+            return { ok: true };
         },
     };
-    let active = 0;
-    let maxActive = 0;
+    let catalogCalls = 0;
     const gatewayClient = {
         async fetchModels() {
-            active += 1;
-            maxActive = Math.max(maxActive, active);
-            await new Promise((resolve) => setTimeout(resolve, 30));
-            active -= 1;
-            return { items: [{ name: 'claude-x', protocol_faces: ['anthropic'] }] };
+            catalogCalls += 1;
+            throw new Error('startup must not query model catalog');
         },
     };
     const runtime = {
         isListening: () => true,
         getUsableFaces: () => ['anthropic'],
-        activate: () => true,
+        activate() { throw new Error('startup must not activate'); },
         revokeRoot() {},
     };
     const result = await runStartupRelayReconcile({
@@ -862,12 +707,13 @@ test('startup rotates multiple users with bounded concurrent model catalog fetch
         gatewayClient,
         listUserDirectories: async () => dirsList,
     });
-    assert.equal(result.rotated, 8);
-    assert.ok(maxActive > 1, 'model catalog fetches must overlap across users');
-    assert.ok(maxActive <= 4, 'startup catalog concurrency stays bounded');
+    assert.equal(result.cleaned, 8);
+    assert.equal(result.rotated, 0);
+    assert.equal(catalogCalls, 0);
+    for (const dirs of dirsList) assert.equal(records.get(dirs.root).relayOwnership, null);
 });
 
-test('startup per-root readiness resolves each root independently after its own reconcile', async () => {
+test('startup per-root readiness resolves each root independently after its own cleanup', async () => {
     const dirsList = [{ root: '/u/alice' }, { root: '/u/bob' }];
     let releaseAlice;
     const aliceGate = new Promise((resolve) => { releaseAlice = resolve; });
@@ -885,7 +731,11 @@ test('startup per-root readiness resolves each root independently after its own 
         async readBindingState(dirs) {
             return { status: 'ok', record: records.get(dirs.root) };
         },
-        async readSettingsState() {
+        async readSettingsState(dirs) {
+            if (dirs.root === '/u/alice') {
+                aliceStartedResolve();
+                await aliceGate;
+            }
             return {
                 readable: true,
                 customUrl: ANTHROPIC_BASE,
@@ -894,42 +744,25 @@ test('startup per-root readiness resolves each root independently after its own 
                 customInjectionEmpty: true,
             };
         },
-        async writeRelayCredential(dirs, opts) {
-            const current = records.get(dirs.root);
-            const record = {
-                ...current,
-                relayOwnership: {
-                    baseUrl: opts.targetBaseUrl,
-                    face: opts.face,
-                    active: sha256(opts.rawCredential),
-                    pending: null,
-                    history: [],
-                },
-            };
-            records.set(dirs.root, record);
-            return { ok: true, record, ownership: record.relayOwnership };
+        async clearRelayCustomUrl() {
+            return { ok: true, changed: true, matched: true, readable: true };
         },
-    };
-    const gatewayClient = {
-        async fetchModels(credential) {
-            if (credential === 'cred_/u/alice') {
-                aliceStartedResolve();
-                await aliceGate;
-            }
-            return { items: [{ name: 'claude-x', protocol_faces: ['anthropic'] }] };
+        async cleanupPluginArtifacts(dirs) {
+            const current = records.get(dirs.root);
+            records.set(dirs.root, { ...current, relayOwnership: null });
+            return { ok: true };
         },
     };
     const runtime = {
         isListening: () => true,
         getUsableFaces: () => ['anthropic'],
-        activate: () => true,
+        activate() { throw new Error('startup must not activate'); },
         revokeRoot() {},
     };
     const perRootReady = new Map();
     const running = runStartupRelayReconcile({
         adapter,
         runtime,
-        gatewayClient,
         listUserDirectories: async () => dirsList,
         perRootReady,
     });
@@ -944,8 +777,8 @@ test('startup per-root readiness resolves each root independently after its own 
     void aliceEntry.promise.then(() => { aliceReady = true; });
     void bobEntry.promise.then(() => { bobReady = true; });
     await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.equal(bobReady, true, 'bob resolves without waiting for alice catalog lookup');
-    assert.equal(aliceReady, false, 'alice still waits for her own reconcile');
+    assert.equal(bobReady, true, 'bob resolves without waiting for alice cleanup');
+    assert.equal(aliceReady, false, 'alice still waits for her own cleanup');
     releaseAlice();
     await running;
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -963,33 +796,28 @@ test('startup retries plugin artifact cleanup for a released chat attempt withou
         releasedAttempts: ['attempt_A'],
         relayOwnership: null,
     };
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.equal(result.cleaned, 1);
     assert.equal(result.rotated, 0);
     assert.equal(events.cleanups.length, 1);
     assert.equal(events.cleanups[0].opts.clearUrl, false);
     assert.equal(events.cleanups[0].opts.clearOwnership, true);
     assert.equal(events.writes.length, 0);
     assert.equal(events.activations.length, 0);
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL,
+        'chat gateway URL must not be cleared for a released chat attempt');
 });
 
-test('startup fails closed instead of rotating when current attempt is tombstoned', async () => {
+test('startup cleans a tombstoned current attempt without issuing credentials', async () => {
     const { state, events, adapter, runtime } = makeFake({});
     state.record = {
         ...state.record,
         attemptId: 'attempt_A',
         releasedAttempts: ['attempt_A'],
     };
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.equal(result.cleaned, 1);
     assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 1);
     assert.equal(events.writes.length, 0);
     assert.equal(events.activations.length, 0);
     assert.deepEqual(events.revokes, ['/u/alice']);
@@ -997,71 +825,7 @@ test('startup fails closed instead of rotating when current attempt is tombstone
     assert.equal(state.record.relayOwnership, null);
 });
 
-test('startup rotation aborts without destructive cleanup when listener stops mid-catalog lookup', async () => {
-    const { state, events, adapter, runtime } = makeFake({});
-    let releaseModels;
-    const gate = new Promise((resolve) => { releaseModels = resolve; });
-    let lookupStartedResolve;
-    const lookupStarted = new Promise((resolve) => { lookupStartedResolve = resolve; });
-    const gatewayClient = {
-        async fetchModels() {
-            lookupStartedResolve();
-            await gate;
-            return { items: [{ name: 'claude-x', protocol_faces: ['anthropic'] }] };
-        },
-    };
-    const running = runReconcile({
-        adapter,
-        runtime,
-        gatewayClient,
-        listUserDirectories: async () => [DIRS],
-    });
-    await lookupStarted;
-    state.listening = false;
-    releaseModels();
-    const result = await running;
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 0);
-    assert.equal(events.writes.length, 0);
-    assert.equal(events.clearUrls.length, 0);
-    assert.equal(events.cleanups.length, 0);
-    assert.ok(state.record.relayOwnership, 'relay ownership preserved for next start');
-});
-
-test('startup rotation honors isStopped signal during catalog lookup', async () => {
-    const { state, events, adapter, runtime } = makeFake({});
-    let releaseModels;
-    const gate = new Promise((resolve) => { releaseModels = resolve; });
-    let lookupStartedResolve;
-    const lookupStarted = new Promise((resolve) => { lookupStartedResolve = resolve; });
-    let stopped = false;
-    const gatewayClient = {
-        async fetchModels() {
-            lookupStartedResolve();
-            await gate;
-            return { items: [{ name: 'claude-x', protocol_faces: ['anthropic'] }] };
-        },
-    };
-    const running = runStartupRelayReconcile({
-        adapter,
-        runtime,
-        gatewayClient,
-        listUserDirectories: async () => [DIRS],
-        isStopped: () => stopped,
-    });
-    await lookupStarted;
-    stopped = true;
-    releaseModels();
-    const result = await running;
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 0);
-    assert.equal(events.writes.length, 0);
-    assert.equal(events.clearUrls.length, 0);
-    assert.equal(events.cleanups.length, 0);
-    assert.ok(state.record.relayOwnership, 'relay ownership preserved for next start');
-});
-
-test('startup failClosed stops without cleanup when stopped during URL clear', async () => {
+test('startup cleanup stops without further destructive steps when stopped during URL clear', async () => {
     const { state, events, adapter, runtime } = makeFake({ listening: false });
     let releaseClear;
     const gate = new Promise((resolve) => { releaseClear = resolve; });
@@ -1078,7 +842,6 @@ test('startup failClosed stops without cleanup when stopped during URL clear', a
     const running = runStartupRelayReconcile({
         adapter,
         runtime,
-        gatewayClient: fakeGatewayClient(),
         listUserDirectories: async () => [DIRS],
         isStopped: () => stopped,
     });
@@ -1093,7 +856,7 @@ test('startup failClosed stops without cleanup when stopped during URL clear', a
     assert.ok(state.record.relayOwnership, 'ownership preserved for next start');
 });
 
-test('startup failClosed passes shouldStop and skips cleanup after shutdown during cleanup', async () => {
+test('startup cleanup passes shouldStop and skips cleanup after shutdown during cleanup', async () => {
     const { state, events, adapter, runtime } = makeFake({ listening: false });
     let releaseCleanup;
     const gate = new Promise((resolve) => { releaseCleanup = resolve; });
@@ -1113,7 +876,6 @@ test('startup failClosed passes shouldStop and skips cleanup after shutdown duri
     const running = runStartupRelayReconcile({
         adapter,
         runtime,
-        gatewayClient: fakeGatewayClient(),
         listUserDirectories: async () => [DIRS],
         isStopped: () => stopped,
     });
@@ -1121,83 +883,11 @@ test('startup failClosed passes shouldStop and skips cleanup after shutdown duri
     stopped = true;
     releaseCleanup();
     const result = await running;
+    assert.equal(result.failed, 1);
     assert.equal(result.cleaned, 0);
     assert.equal(events.cleanups.length, 1);
     assert.equal(typeof events.cleanups[0].opts.shouldStop, 'function');
     assert.ok(state.record.relayOwnership, 'ownership preserved for next start');
-});
-
-test('startup model catalog lookup receives abort signal and cancels on shutdown', async () => {
-    const { state, events, adapter, runtime } = makeFake({});
-    let receivedOptions = null;
-    let lookupStartedResolve;
-    const lookupStarted = new Promise((resolve) => { lookupStartedResolve = resolve; });
-    const gatewayClient = {
-        fetchModels(credential, options) {
-            receivedOptions = options;
-            lookupStartedResolve();
-            return new Promise((resolve, reject) => {
-                if (options && options.signal) {
-                    options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
-                }
-            });
-        },
-    };
-    const controller = new AbortController();
-    const running = runStartupRelayReconcile({
-        adapter,
-        runtime,
-        gatewayClient,
-        listUserDirectories: async () => [DIRS],
-        signal: controller.signal,
-        isStopped: () => controller.signal.aborted,
-    });
-    await lookupStarted;
-    assert.equal(receivedOptions && receivedOptions.signal, controller.signal);
-    controller.abort();
-    const result = await running;
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 0);
-    assert.equal(events.writes.length, 0);
-    assert.equal(events.clearUrls.length, 0);
-    assert.equal(events.cleanups.length, 0);
-    assert.ok(state.record.relayOwnership, 'relay ownership preserved for next start');
-});
-
-test('startup rotation passes shouldStop to credential write and stops on shutdown', async () => {
-    const { state, events, adapter, runtime } = makeFake({});
-    const originalWrite = adapter.writeRelayCredential.bind(adapter);
-    let releaseWrite;
-    const gate = new Promise((resolve) => { releaseWrite = resolve; });
-    let startedResolve;
-    const started = new Promise((resolve) => { startedResolve = resolve; });
-    adapter.writeRelayCredential = async (directories, opts) => {
-        events.writes.push(opts);
-        startedResolve();
-        await gate;
-        if (opts && typeof opts.shouldStop === 'function' && opts.shouldStop() === true) {
-            return { ok: false, reason: 'stopped', partial: false };
-        }
-        return originalWrite(directories, opts);
-    };
-    let stopped = false;
-    const running = runStartupRelayReconcile({
-        adapter,
-        runtime,
-        gatewayClient: fakeGatewayClient(),
-        listUserDirectories: async () => [DIRS],
-        isStopped: () => stopped,
-    });
-    await started;
-    stopped = true;
-    releaseWrite();
-    const result = await running;
-    assert.equal(result.rotated, 0);
-    assert.equal(result.failed, 0);
-    assert.equal(events.writes.length, 1);
-    assert.equal(typeof events.writes[0].shouldStop, 'function');
-    assert.equal(events.activations.length, 0);
-    assert.ok(state.record.relayOwnership, 'existing relay ownership preserved for next start');
 });
 
 test('startup pending-only cleanup passes shouldStop and preserves pending on shutdown', async () => {
@@ -1231,7 +921,6 @@ test('startup pending-only cleanup passes shouldStop and preserves pending on sh
     const running = runStartupRelayReconcile({
         adapter,
         runtime,
-        gatewayClient: fakeGatewayClient(),
         listUserDirectories: async () => [DIRS],
         isStopped: () => stopped,
     });
@@ -1247,9 +936,8 @@ test('startup pending-only cleanup passes shouldStop and preserves pending on sh
         'pending ownership preserved for next start');
 });
 
-test('startup failClosed preserves ownership when rereading binding fails after partial write', async () => {
+test('startup cleanup preserves ownership when rereading binding fails after URL clear', async () => {
     const { state, adapter, runtime, events } = makeFake({});
-    const newFp = sha256('N'.repeat(43));
     const originalRead = adapter.readBindingState.bind(adapter);
     let readCount = 0;
     adapter.readBindingState = async (directories) => {
@@ -1257,35 +945,13 @@ test('startup failClosed preserves ownership when rereading binding fails after 
         if (readCount >= 2) throw new Error('store read failed');
         return originalRead(directories);
     };
-    adapter.writeRelayCredential = async (directories, opts) => {
-        events.writes.push(opts);
-        state.record = {
-            ...state.record,
-            relayOwnership: {
-                ...state.record.relayOwnership,
-                pending: {
-                    targetBaseUrl: opts.targetBaseUrl,
-                    face: opts.face,
-                    newFingerprint: newFp,
-                },
-            },
-        };
-        return { ok: false, reason: 'readback_failed', partial: true };
-    };
-    const result = await runReconcile({
-        adapter,
-        runtime,
-        listUserDirectories: async () => [DIRS],
-    });
+    const result = await runReconcile({ adapter, runtime });
     assert.equal(result.failed, 1);
-    assert.equal(result.rotated, 0);
     assert.equal(result.cleaned, 0);
-    assert.equal(events.writes.length, 1);
     assert.equal(events.clearUrls.length, 1);
     assert.equal(events.cleanups.length, 1);
     assert.equal(events.cleanups[0].opts.clearOwnership, false);
-    assert.ok(state.record.relayOwnership && state.record.relayOwnership.pending,
-        'ownership must stay for next-start cleanup of the partially written credential');
-    assert.equal(state.record.relayOwnership.pending.newFingerprint, newFp);
+    assert.ok(state.record.relayOwnership,
+        'ownership must stay for next-start cleanup after reread failure');
     assert.equal(state.settings.customUrl, '');
 });

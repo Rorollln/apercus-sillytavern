@@ -75,7 +75,7 @@ function relayTargetUrls(ownership) {
 }
 
 // 非 chat 面的 settings 前置：settings 可读、无自定义注入、后处理为 NONE。
-// /apply-model、/relay-sync、/status、启动轮换与运行时复核共用同一判据。
+// /apply-model、/relay-sync、/status 与运行时复核共用同一判据。
 function settingsPreconditionsOk(settings) {
     return !!settings
         && settings.readable === true

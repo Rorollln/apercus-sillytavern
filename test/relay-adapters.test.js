@@ -1268,6 +1268,28 @@ test('anthropic stream: missing terminal on finish and duplicate message_stop', 
     assert.equal(machine2.finish().error, 'duplicate_terminal');
 });
 
+test('anthropic stream tolerates keepalive ping after terminal without failing', () => {
+    const machine = createStreamStateMachine('anthropic', 'fb');
+    machine.feed({
+        event: 'message_start',
+        data: JSON.stringify({ type: 'message_start', message: { id: 'm', model: 'c', usage: { input_tokens: 1 } } }),
+    });
+    machine.feed({
+        event: 'message_delta',
+        data: JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } }),
+    });
+    const stop = machine.feed({ event: 'message_stop', data: JSON.stringify({ type: 'message_stop' }) });
+    assert.equal(stop.error, null);
+    assert.equal(stop.finished, true);
+    const ping = machine.feed({ event: 'ping', data: JSON.stringify({ type: 'ping' }) });
+    assert.equal(ping.error, null);
+    assert.equal(ping.finished, true);
+    assert.equal(ping.output.length, 0);
+    const end = machine.finish();
+    assert.equal(end.error, null);
+    assert.equal(end.finished, true);
+});
+
 test('anthropic stream: content_block_stop is ignored and lone text_delta works for minimal streams', () => {
     const machine = createStreamStateMachine('anthropic', 'fb');
     machine.feed({

@@ -1228,6 +1228,158 @@ test('release of a non-current attempt tombstones it before a delayed apply can 
     assert.equal(h.state.record.relayOwnership.pending.face, 'responses');
 });
 
+test('failed non-chat prepare rolls back the in-memory attempt token', async () => {
+    const h = buildRelayCore({
+        settings: baseSettings({ customUrl: '', customModel: 'model-b' }),
+        faces: ['responses'],
+    });
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-b', switchSource: false, attempt_id: 'attempt_A',
+    }));
+    assert.equal(res.statusCode, 200);
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+    // 清掉 A 留下的 pending，使 B 能走到 prepare 失败分支（保留 A 的当前令牌）。
+    h.state.record = { ...h.state.record, relayOwnership: null };
+
+    h.state.prepareResult = { ok: false, reason: 'store_failed', partial: false };
+    res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-b', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.json().error.code, 'custom_source_write_failed');
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    // B 未落盘就失败：内存令牌应回到 A，释放 B 只能按 superseded 跳过，
+    // 不能把 A 的当前接入当作 B 清理。
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key', JSON.stringify({ attempt_id: 'attempt_B' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'superseded' });
+    assert.equal(h.calls.release.length, 0);
+    assert.equal(h.state.record.releasedAttempts.includes('attempt_B'), true);
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key', JSON.stringify({ attempt_id: 'attempt_A' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+});
+
+test('release of the durable current attempt is not tombstoned as superseded by a stale in-memory token', async () => {
+    const h = buildRelayCore({
+        record: baseRecord({ attemptId: 'attempt_A' }),
+        settings: baseSettings({ customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: 'model-a' }),
+        faces: ['responses'],
+    });
+    // 让 chat /apply-model 返回结果不确定（写盘状态未知），内存保留令牌 B；
+    // 持久化当前接入仍是 A。旧标签页携带 A 调 /release-custom-key 时不得
+    // 把 A 写成 superseded 墓碑（否则下一次核对会 fail-closed 清掉有效 key），
+    // 应按持久化当前接入继续清理。
+    h.state.writeCustomResult = {
+        ok: false, conflict: false, known: false, customWritten: null, envelopeWritten: null,
+    };
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.json().error.code, 'custom_source_write_partial');
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'attempt_A', auth_generation: 'gen-1' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+    assert.equal(h.state.record.releasedAttempts.includes('attempt_A'), true);
+});
+
+test('fully unwritten failed chat apply rolls back the in-memory attempt token', async () => {
+    const h = buildRelayCore({
+        record: baseRecord(),
+        settings: baseSettings({ customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: 'model-a' }),
+        faces: ['responses'],
+    });
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_A',
+    }));
+    assert.equal(res.statusCode, 200);
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    h.state.writeCustomResult = {
+        ok: false, conflict: false, known: true, customWritten: false, envelopeWritten: false,
+    };
+    res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.json().error.code, 'custom_source_write_failed');
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    // 内存令牌应回到 A：释放 B 只能按 superseded 跳过，释放 A 仍按当前接入清理。
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key', JSON.stringify({ attempt_id: 'attempt_B' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'superseded' });
+    assert.equal(h.calls.release.length, 0);
+    assert.equal(h.state.record.releasedAttempts.includes('attempt_B'), true);
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key', JSON.stringify({ attempt_id: 'attempt_A' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+});
+
+test('stale-token release read failure records an in-memory tombstone for delayed requests', async () => {
+    const h = buildRelayCore({
+        record: baseRecord({ attemptId: 'attempt_A' }),
+        settings: baseSettings({ customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: 'model-a' }),
+        faces: ['responses'],
+    });
+    h.state.writeCustomResult = {
+        ok: false, conflict: false, known: false, customWritten: null, envelopeWritten: null,
+    };
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    // 释放 A 时持久化读失败：返回 read_failed，但仍须记住 A 已释放。
+    h.state.readBindingHook = async () => { throw new Error('store read failed'); };
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key', JSON.stringify({ attempt_id: 'attempt_A' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'read_failed' });
+    assert.equal(h.calls.release.length, 0);
+    h.state.readBindingHook = null;
+
+    // 读盘恢复后，迟到的同 attempt apply/sync 不得再写入或激活。
+    const preparesBefore = h.calls.prepare.length;
+    res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_A',
+    }));
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.json().error.code, 'not_connected');
+    assert.equal(res.json().error.binding_changed, true);
+    assert.equal(h.calls.prepare.length, preparesBefore);
+
+    res = await call(h.core.handlers.relaySync, postReq(
+        '/relay-sync', JSON.stringify({ attempt_id: 'attempt_A' }),
+    ));
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.json().error.code, 'not_connected');
+    assert.equal(res.json().error.binding_changed, true);
+    assert.equal(h.calls.writeRelay.length, 0);
+});
+
 test('POST /relay-sync submits pending credential, activates mapping, and never echoes the credential', async () => {
     const h = buildRelayCore({
         record: baseRecord({

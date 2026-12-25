@@ -1323,7 +1323,7 @@ function createSecretBindingAdapter(options) {
                 return { ok: false, reason: 'ownership_mismatch', partial: false };
             }
             // 任何写入（包括 pending.new_fingerprint）前确认 Custom 命名空间为空
-            // 或全部为当前绑定的插件自有条目；启动轮换与 /relay-sync 共用此闸。
+            // 或全部为当前绑定的插件自有条目；/relay-sync 写凭据共用此闸。
             const preEntries = await readCustomEntries(manager);
             if (!preEntries.ok) return { ok: false, reason: 'read_failed', partial: false };
             const ownedValues = gatewayKeyValues(current);

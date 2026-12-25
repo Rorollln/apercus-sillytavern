@@ -4,9 +4,9 @@
 
 ## 当前范围（硬边界）
 
-1. **统一 Pass**：Pass 是未来唯一的身份权威。登录、账户绑定、凭据交付只能来自网关侧批准的授权/交付契约（当前＝网关连接契约 v1.35 草稿：官方网页授权＋插件登录凭据；契约文档已合入网关 main，C1 冻结状态以网关仓库为准；控制面已挂载——2026-12-06 探测 `POST /api/connect/requests` 200、`GET /api/plugin/me` 401；同日已在本地 1.19.1 实例完成通行证登录、门户批准、凭据领取与模型接入（冒烟非验收，不替代 C1/C2/C3 与生产前置）。**例外（relay credential carve-out）**：非 chat 协议面的 relay credential 是插件服务端生成的本地回环 bearer 凭据，不是 Pass/网关登录凭据，不来自也不替代网关授权/交付契约，不能直接认证网关数据面；持有者可经回环中继、以绑定用户的网关 key 发起模型调用（受中继准入、绑定状态与网关策略约束）。
+1. **统一 Pass**：Pass 是未来唯一的身份权威。登录、账户绑定、凭据交付只能来自网关侧批准的授权/交付契约（当前＝网关连接契约 v1.35 草稿：官方网页授权＋插件登录凭据；契约文档已合入网关 main，C1 冻结状态以网关仓库为准；控制面已挂载——2026-12-06 探测 `POST /api/connect/requests` 200、`GET /api/plugin/me` 401；同日已在本地 1.19.1 实例完成通行证登录、门户批准、凭据领取与模型接入（冒烟非验收，不替代 C1/C2/C3 与生产前置）。**例外（relay credential carve-out）**：非 chat 协议面的 relay credential 是插件服务端生成的本地回环 bearer 凭据，不是 Pass/网关登录凭据，不来自也不替代网关授权/交付契约，不能直接认证网关数据面；持有者可经回环中继、以绑定用户的网关 key 发起模型调用（受中继准入、绑定状态与网关策略约束）。在网关正式批准并交付该凭据类型前，非 chat 面保持编译期禁用。
 2. **无后端授权就不假装成功**：网关授权/交付契约未落地前，不得实现真实登录、不得返回伪造的成功响应，不得把 501 改写成“已登录”，不得把本地状态展示成已连接。「已授权」与「已连接」分层——已连接只在酒馆报告连接成功后显示；契约交付前不得标记已授权。
-3. **不手填 key、不使用共享 key**：不提供手填 key 输入框，不回退共享 key，不把 Pass 身份令牌当作网关 key，不引入任何替代凭据方案。插件只经网关连接契约取回网关 key；key 列表只查询与选用，不创建 / 删除 / 重置。relay credential 不是手填/共享/替代网关 key 方案：仅由服务端经 `POST /relay-sync` 或 `init()` 启动轮换写入 ST `api_key_custom` 的 active 条目，插件流程不写入浏览器/前端状态/日志/响应；部署必须保持 ST `allowKeysExposure: false`（否则 ST 原生 view/find 可回显 secret）。
+3. **不手填 key、不使用共享 key**：不提供手填 key 输入框，不回退共享 key，不把 Pass 身份令牌当作网关 key，不引入任何替代凭据方案。插件只经网关连接契约取回网关 key；key 列表只查询与选用，不创建 / 删除 / 重置。relay credential 不是手填/共享/替代网关 key 方案：仅由服务端经 `POST /relay-sync` 写入 ST `api_key_custom` 的 active 条目，启动阶段只做清理与归属撤销、不签发新凭据；插件流程不写入浏览器/前端状态/日志/响应；部署必须保持 ST `allowKeysExposure: false`（否则 ST 原生 view/find 可回显 secret）。
 4. **无 raw key 持久化**：浏览器不写 localStorage/sessionStorage，不保存或回显原始 key、Authorization、Cookie 或上游凭据；服务端仅可把网关连接契约（v1.35 草稿）取得的 key 与插件登录凭据、以及插件服务端生成的 relay credential 写入 ST 服务端 secret 的两个命名空间——`apercus_gateway`（封闭字段信封：`{"version":1,"login_credential","key","username"}`，可选 `custom_keys` 归属列表 ≤8、`auth_generation`、`attempt_id`（当前接入令牌，仅用于 `/release-custom-key` 栅栏与重启后核对）、`released_attempts`（已释放接入令牌的有界墓碑 ≤32，用于重启后拒绝迟到的 `/apply-model` 与 `/relay-sync`）、`relay_ownership`；未知键按解析失败处理）与 `api_key_custom`（ST Custom 源读取的原始值；**仅在用户确认接入 Custom 源时**按 ST 原生保存路径写入——已按 ST 1.17.0 源码实证：`SECRET_KEYS.CUSTOM` / 前端 `writeSecret` 同路径、服务端 secrets.json、浏览器零持久化）——不写其他 secret，写入均 fail-closed（写失败不标记已授权），不持久化原始请求头/请求体/上游错误正文。`relay_ownership` 只存 relay credential 的 SHA-256 指纹（active/pending/history），raw relay credential 只允许存 `api_key_custom` 的 active 条目；`custom_keys` 仍只管理 chat 网关 key；进入非 chat 时删除 `api_key_custom` 中插件自有网关 key 条目（信封保留网关 key 供切回 chat），旧 relay 条目按归属清理；不持久化/不删除用户自有 secret。控制面已挂载后，写路径仍只在真实网页授权批准并领取成功后可达；本仓 stub/fixture 测试不代表验收。
 5. **无 updater / download loader**：本阶段不实现自动更新或下载安装器。
 6. **node tests**：测试使用 `node --test`，只依赖 Node 原生能力（Node >= 20），不引入 npm 运行时依赖。测试使用隔离 stub/fixture，不代表真实 Pass 或真实 SillyTavern 验收。
@@ -23,7 +23,7 @@
 
 固定回环监听地址与端口（`127.0.0.1:17861`）及 relay 目标 URL（`http://127.0.0.1:17861/<face>/v1`，face ∈ `anthropic` / `responses`）同为编译期常量，禁止请求字段或环境覆盖；监听失败不换端口、直接 fail-closed。
 
-身份：插件正常路由只取 SillyTavern 注入的当前用户目录（`req.user.directories`），不读请求体/查询参数/请求头里的 user id，也不回落到默认用户或共享凭据。本地回环中继以 relay credential 校验材料解析到当前用户绑定并固定快照、复核世代，不把路径形状当作鉴权；启动清理/轮换通过 ST users 模块 `getUserDirectoriesList()` 逐用户按精确归属处理，启动阶段没有 `req.user`。
+身份：插件正常路由只取 SillyTavern 注入的当前用户目录（`req.user.directories`），不读请求体/查询参数/请求头里的 user id，也不回落到默认用户或共享凭据。本地回环中继以 relay credential 校验材料解析到当前用户绑定并固定快照、复核世代，不把路径形状当作鉴权；启动清理通过 ST users 模块 `getUserDirectoriesList()` 逐用户按精确归属处理（只做清理与归属撤销，不签发 relay credential、不激活映射），启动阶段没有 `req.user`。
 
 ## 目录与安装
 
@@ -35,7 +35,7 @@
 
 ## 协议声明
 
-服务端与 UI 共同强制协议面门控：`chat` 为既有可用面；`anthropic` / `responses` 仅在原生适配器落地、face 加入服务端编译期 `VERIFIED_FACES` 且中继可用后可选（`responses` 还需网关 `POST /v1/responses` 实际挂载门控），未验证/未挂载面在 UI 禁用且服务端 `/apply-model`、`/relay-sync` 与中继路由一律拒绝；当前编译器默认未登记任何已通过真实 ST 门控的非 chat face，故两者保持禁用。不得把目录展示、`/status` 200 或 `/status.protocols` 解释为可连接。
+服务端与 UI 共同强制协议面门控：`chat` 为既有可用面；`anthropic` / `responses` 仅在网关正式批准并交付 relay credential 凭据类型、原生适配器落地、face 加入服务端编译期 `VERIFIED_FACES` 且中继可用后可选（`responses` 还需网关 `POST /v1/responses` 实际挂载门控），未验证/未挂载面在 UI 禁用且服务端 `/apply-model`、`/relay-sync` 与中继路由一律拒绝；当前编译器默认未登记任何已通过真实 ST 门控的非 chat face，故两者保持禁用。不得把目录展示、`/status` 200 或 `/status.protocols` 解释为可连接。
 
 ## API 契约
 

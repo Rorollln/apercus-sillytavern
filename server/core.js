@@ -432,7 +432,7 @@ function normalizeBindingRecord(raw) {
 }
 
 // 当前持久化接入令牌已被释放（墓碑落盘）：恢复/核对路径不得再激活旧
-// relay 凭据或启动轮换，必须 fail-closed 清理插件产物。
+// relay 凭据，必须 fail-closed 清理插件产物。
 function currentAttemptReleased(record) {
     if (!record || typeof record.attemptId !== 'string' || record.attemptId === '') return false;
     return Array.isArray(record.releasedAttempts) && record.releasedAttempts.includes(record.attemptId);
@@ -997,9 +997,9 @@ function createCore(deps) {
         ? deps.relaySyncRateLimitPerMinute
         : DEFAULT_RELAY_SYNC_RATE_LIMIT_PER_MINUTE;
     const relayRuntime = deps && deps.relayRuntime ? deps.relayRuntime : null;
-    // 插件 init 可把启动归属核对/轮换放到后台执行并把完成 promise 传进来：
+    // 插件 init 可把启动归属清理放到后台执行并把完成 promise 传进来：
     // 路由照常挂载，但每个请求在进入处理器前等待它落定，避免请求与启动清理
-    // 交错写同一用户的 settings/secret。启动轮换完成前中继运行时没有内存映射。
+    // 交错写同一用户的 settings/secret。启动清理完成前中继运行时没有内存映射。
     const startupReady = deps && deps.startupReady
         && typeof deps.startupReady.then === 'function'
         ? deps.startupReady
@@ -3581,12 +3581,45 @@ function createCore(deps) {
                 if (attemptId !== null) {
                     if (currentAttempt !== undefined) {
                         if (currentAttempt !== attemptId && !allowInvalidatedCleanup) {
-                            // 本次取消的接入不是当前接入：记墓碑，防止其迟到
-                            // 的 /apply-model 在清理之后重新写入 pending/key。
-                            rememberReleasedRelayAttempt(directories.root, attemptId);
-                            tombstoneAttempts.add(attemptId);
-                            if (!(await persistTombstones())) return { status: 'failed' };
-                            return { status: 'superseded' };
+                            // 内存令牌可能是尚未落盘就失败的新接入；此时持久化
+                            // 当前接入仍是旧 attempt，不能把旧 attempt 当作
+                            // superseded 写墓碑（否则下一次核对会误清有效 key）。
+                            let durable = null;
+                            try {
+                                durable = await readBindingRecordDetailed(directories);
+                            } catch {
+                                durable = null;
+                            }
+                            if (!durable || durable.readFailed === true) {
+                                // 读盘失败无法判断该 attempt 是否为持久化当前接入，
+                                // 但仍须记内存墓碑，阻止迟到的同 attempt apply/sync
+                                // 在读盘恢复后重新写入或激活。
+                                rememberReleasedRelayAttempt(directories.root, attemptId);
+                                tombstoneAttempts.add(attemptId);
+                                return { status: 'read_failed' };
+                            }
+                            const durableAttemptId = durable.record
+                                ? (durable.record.attemptId || '')
+                                : '';
+                            const durableReleased = !!(durable.record
+                                && Array.isArray(durable.record.releasedAttempts)
+                                && durable.record.releasedAttempts.includes(attemptId));
+                            if (durableAttemptId === attemptId) {
+                                if (durableReleased) {
+                                    relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                                    return { status: 'superseded' };
+                                }
+                                // 请求释放的是持久化当前接入：按当前接入继续清理，
+                                // 不写 superseded 墓碑。
+                                relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                            } else {
+                                // 本次取消的接入不是当前接入：记墓碑，防止其迟到
+                                // 的 /apply-model 在清理之后重新写入 pending/key。
+                                rememberReleasedRelayAttempt(directories.root, attemptId);
+                                tombstoneAttempts.add(attemptId);
+                                if (!(await persistTombstones())) return { status: 'failed' };
+                                return { status: 'superseded' };
+                            }
                         }
                     } else {
                         const detailed = await readBindingRecordDetailed(directories);
@@ -4166,13 +4199,25 @@ function createCore(deps) {
                     // chat 写入同样登记本次接入令牌，供界面取消/失败时用
                     // /release-custom-key 的 attempt_id 栅栏防止误删较新接入的 key。
                     const attemptId = clientAttemptId || crypto.randomBytes(16).toString('base64url');
+                    const previousAttempt = relayAttemptByRoot.get(root);
+                    const previousAttemptSeq = relayAttemptSeqByRoot.get(root);
+                    const rollbackAttempt = () => {
+                        if (relayAttemptByRoot.get(root) !== attemptId) return;
+                        if (previousAttempt === undefined) relayAttemptByRoot.delete(root);
+                        else relayAttemptByRoot.set(root, previousAttempt);
+                        if (previousAttemptSeq === undefined) relayAttemptSeqByRoot.delete(root);
+                        else relayAttemptSeqByRoot.set(root, previousAttemptSeq);
+                    };
                     relayAttemptByRoot.set(root, attemptId);
                     relayAttemptSeqByRoot.set(root, requestSeq);
                     let working = current;
                     // 从 relay 模式切回 chat：先撤销映射并按归属清理 relay 条目与
                     // relay_ownership，再写网关 key。
                     if (current.relayOwnership) {
-                        if (!cleanupPluginArtifacts) return { kind: 'conflict' };
+                        if (!cleanupPluginArtifacts) {
+                            rollbackAttempt();
+                            return { kind: 'conflict' };
+                        }
                         let cleaned;
                         try {
                             cleaned = await cleanupPluginArtifacts(directories, current, {
@@ -4180,15 +4225,21 @@ function createCore(deps) {
                                 clearOwnership: true,
                             });
                         } catch {
+                            rollbackAttempt();
                             return { kind: 'write_partial' };
                         }
-                        if (!cleaned || cleaned.ok !== true) return { kind: 'write_partial' };
+                        if (!cleaned || cleaned.ok !== true) {
+                            rollbackAttempt();
+                            return { kind: 'write_partial' };
+                        }
                         revokeRelayRoot(root);
                         if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                            rollbackAttempt();
                             return { kind: 'write_partial' };
                         }
                         const afterClean = await readBindingRecordFor(directories);
                         if (!afterClean || afterClean.loginCredential !== current.loginCredential) {
+                            rollbackAttempt();
                             return { kind: 'conflict' };
                         }
                         working = afterClean;
@@ -4196,6 +4247,7 @@ function createCore(deps) {
                         revokeRelayRoot(root);
                     }
                     if (!writeCustomSourceKey) {
+                        rollbackAttempt();
                         return {
                             kind: 'normalized',
                             normalized: {
@@ -4223,7 +4275,22 @@ function createCore(deps) {
                             },
                         };
                     }
-                    if (normalized.conflict) return { kind: 'normalized', normalized };
+                    if (normalized.conflict) {
+                        if (normalized.known === true
+                            && normalized.customWritten === false
+                            && normalized.envelopeWritten === false) {
+                            rollbackAttempt();
+                        }
+                        return { kind: 'normalized', normalized };
+                    }
+                    if (!normalized.ok) {
+                        if (normalized.known === true
+                            && normalized.customWritten === false
+                            && normalized.envelopeWritten === false) {
+                            rollbackAttempt();
+                        }
+                        return { kind: 'normalized', normalized };
+                    }
                     if (epochFor(root) !== epochAtStart) {
                         return {
                             kind: 'normalized',
@@ -4371,6 +4438,15 @@ function createCore(deps) {
                 // 精确栅栏到本次接入；未提供时由服务端生成。必须在写 pending
                 // 之前登记，才能覆盖 prepare 部分写入/响应丢失后的清理。
                 const attemptId = clientAttemptId || crypto.randomBytes(16).toString('base64url');
+                const previousAttempt = relayAttemptByRoot.get(root);
+                const previousAttemptSeq = relayAttemptSeqByRoot.get(root);
+                const rollbackAttempt = () => {
+                    if (relayAttemptByRoot.get(root) !== attemptId) return;
+                    if (previousAttempt === undefined) relayAttemptByRoot.delete(root);
+                    else relayAttemptByRoot.set(root, previousAttempt);
+                    if (previousAttemptSeq === undefined) relayAttemptSeqByRoot.delete(root);
+                    else relayAttemptSeqByRoot.set(root, previousAttemptSeq);
+                };
                 relayAttemptByRoot.set(root, attemptId);
                 relayAttemptSeqByRoot.set(root, requestSeq);
                 let prepared;
@@ -4386,10 +4462,11 @@ function createCore(deps) {
                 }
                 if (!prepared || prepared.ok !== true) {
                     if (prepared && prepared.reason === 'conflict') {
-                        if (relayAttemptByRoot.get(root) === attemptId) relayAttemptByRoot.delete(root);
+                        rollbackAttempt();
                         return { kind: 'conflict' };
                     }
                     if (prepared && prepared.partial === true) return { kind: 'write_partial' };
+                    rollbackAttempt();
                     return { kind: 'write_failed' };
                 }
                 // prepare 已写入 pending；期间 logout/epoch 变化不能再报成功，

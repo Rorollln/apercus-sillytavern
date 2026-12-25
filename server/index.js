@@ -157,7 +157,6 @@ async function init(router) {
         reconcilePromise = runStartupRelayReconcile({
             adapter: bindingAdapter,
             runtime: relayRuntime,
-            gatewayClient,
             listUserDirectories: loadStUserDirectories,
             perRootReady: startupRoots,
             isStopped: () => lifecycle.stopping,

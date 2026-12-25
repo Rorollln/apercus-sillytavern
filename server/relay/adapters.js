@@ -1237,6 +1237,17 @@ function createStreamStateMachine(face, modelFallback) {
                 && typeof parsedForType.value.type === 'string'
                 ? parsedForType.value.type
                 : null;
+            if (face === 'anthropic' && payloadType === 'ping'
+                && (eventName === null || eventName === 'ping')) {
+                // Anthropic 可能在实际终止事件之后仍发 keepalive ping；它不改变
+                // 已收到的完整回复，不应把成功流判为失败。
+                return {
+                    output: [],
+                    error: null,
+                    finished: true,
+                    commit: false,
+                };
+            }
             return fail(isTerminalType(payloadType) ? 'duplicate_terminal' : 'event_after_terminal');
         }
 
