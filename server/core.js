@@ -3595,7 +3595,6 @@ function createCore(deps) {
                                 // 但仍须记内存墓碑，阻止迟到的同 attempt apply/sync
                                 // 在读盘恢复后重新写入或激活。
                                 rememberReleasedRelayAttempt(directories.root, attemptId);
-                                tombstoneAttempts.add(attemptId);
                                 return { status: 'read_failed' };
                             }
                             const durableAttemptId = durable.record
@@ -3610,8 +3609,11 @@ function createCore(deps) {
                                     return { status: 'superseded' };
                                 }
                                 // 请求释放的是持久化当前接入：按当前接入继续清理，
-                                // 不写 superseded 墓碑。
-                                relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                                // 不写 superseded 墓碑。pending_only 在清理成功前
+                                // 不改写内存令牌（成功分支会自行置 superseded）。
+                                if (releaseBody.pendingOnly !== true) {
+                                    relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                                }
                             } else {
                                 // 本次取消的接入不是当前接入：记墓碑，防止其迟到
                                 // 的 /apply-model 在清理之后重新写入 pending/key。
@@ -3627,10 +3629,17 @@ function createCore(deps) {
                         if (detailed.record && !allowInvalidatedCleanup) {
                             const currentGeneration = detailed.record.authGeneration || '';
                             const currentAttemptId = detailed.record.attemptId || '';
-                            if (releaseBody.authGeneration === null
-                                || releaseBody.authGeneration !== currentGeneration
-                                || currentAttemptId === ''
-                                || currentAttemptId !== attemptId) {
+                            const sameDurableAttempt = currentAttemptId !== ''
+                                && currentAttemptId === attemptId;
+                            const generationMatches = releaseBody.authGeneration !== null
+                                && releaseBody.authGeneration === currentGeneration;
+                            if (!sameDurableAttempt || !generationMatches) {
+                                if (sameDurableAttempt) {
+                                    // 请求的是持久化当前接入但无法证明属于当前绑定：
+                                    // 拒绝释放且不写墓碑，避免响应 superseded 却把
+                                    // 有效当前接入标成已释放。
+                                    return { status: 'superseded' };
+                                }
                                 rememberReleasedRelayAttempt(directories.root, attemptId);
                                 tombstoneAttempts.add(attemptId);
                                 if (!(await persistTombstones())) return { status: 'failed' };
@@ -4584,6 +4593,9 @@ function createCore(deps) {
             });
             // H5：冲突只有“可证明完全未写”（known 且 custom/envelope 都 false）
             // 才能按 409 让 UI 安全回滚 URL；只要已知任一写入或结果未知，按 partial 502。
+            // 注意 Custom 写失败后的归属回滚可能已把本次 attempt_id 透传写入信封
+            // （适配器仍报 envelopeWritten:false）；该子例不改变错误映射，但内存
+            // 令牌回滚不代表信封里没有记录该 attempt_id。
             if (outcome.kind === 'target_mismatch') {
                 const extra = outcome.settingsChanged === true
                     ? { settings_changed: true }

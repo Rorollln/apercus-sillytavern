@@ -435,7 +435,7 @@ test('startup clears stale prepare-only pending under chat gateway URL without t
     assert.equal(state.record.relayOwnership, null);
 });
 
-test('startup pending-only fast path re-reads and cleans remaining active ownership', async () => {
+test('startup cleans active ownership instead of pending-only fast path under chat gateway URL', async () => {
     const { state, adapter, runtime, events } = makeFake({
         record: {
             loginCredential: 'cred_login_1',
@@ -454,7 +454,7 @@ test('startup pending-only fast path re-reads and cleans remaining active owners
     });
     const result = await runReconcile({ adapter, runtime });
     assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 1, skipped: 0, failed: 0 });
-    assert.equal(events.pendingCleared.length, 1);
+    assert.equal(events.pendingCleared.length, 0);
     assert.equal(events.clearUrls.length, 0);
     assert.equal(events.cleanups.length, 1);
     assert.equal(events.cleanups[0].opts.clearOwnership, true);
@@ -462,6 +462,120 @@ test('startup pending-only fast path re-reads and cleans remaining active owners
     assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
     assert.equal(events.writes.length, 0);
     assert.equal(events.activations.length, 0);
+});
+
+test('startup stale pending clear failure preserves chat gateway key, URL and ownership', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: ['agw_gateway_key_1'],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: null,
+                face: null,
+                active: null,
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
+    });
+    events.cleanupFail = true;
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 0, skipped: 0, failed: 1 });
+    assert.equal(events.pendingCleared.length, 1);
+    assert.equal(events.cleanups.length, 0);
+    assert.ok(state.record.relayOwnership && state.record.relayOwnership.pending,
+        'pending ownership retained for retry');
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
+});
+
+test('startup pending_has_credential falls back to fail-closed full cleanup', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: ['agw_gateway_key_1'],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: null,
+                face: null,
+                active: null,
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
+    });
+    adapter.clearRelayPendingOwnership = async () => ({
+        ok: false, reason: 'pending_has_credential',
+    });
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 1, skipped: 0, failed: 0 });
+    assert.equal(events.cleanups.length, 1);
+    assert.equal(events.cleanups[0].opts.clearOwnership, true);
+    assert.equal(state.record.relayOwnership, null);
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
+});
+
+test('startup pending clears nothing and fresh read finds no ownership skips', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: ['agw_gateway_key_1'],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: null,
+                face: null,
+                active: null,
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
+    });
+    adapter.clearRelayPendingOwnership = async () => {
+        events.pendingCleared.push(true);
+        state.record = { ...state.record, relayOwnership: null };
+        return { ok: true, cleared: false };
+    };
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 0, skipped: 1, failed: 0 });
+    assert.equal(events.pendingCleared.length, 1);
+    assert.equal(events.cleanups.length, 0);
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
+});
+
+test('startup pending clears nothing but fresh read still has ownership cleans up', async () => {
+    const { state, adapter, runtime, events } = makeFake({
+        record: {
+            loginCredential: 'cred_login_1',
+            key: 'agw_gateway_key_1',
+            username: 'alice',
+            customKeys: ['agw_gateway_key_1'],
+            authGeneration: 'gen-1',
+            relayOwnership: ownership({
+                baseUrl: null,
+                face: null,
+                active: null,
+                pending: { targetBaseUrl: RESPONSES_BASE, face: 'responses', newFingerprint: null },
+            }),
+        },
+        settings: { readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL },
+    });
+    adapter.clearRelayPendingOwnership = async () => {
+        events.pendingCleared.push(true);
+        return { ok: true, cleared: false };
+    };
+    const result = await runReconcile({ adapter, runtime });
+    assert.deepEqual(result, { users: 1, rotated: 0, cleaned: 1, skipped: 0, failed: 0 });
+    assert.equal(events.pendingCleared.length, 1);
+    assert.equal(events.cleanups.length, 1);
+    assert.equal(events.cleanups[0].opts.clearOwnership, true);
+    assert.equal(state.record.relayOwnership, null);
+    assert.equal(state.settings.customUrl, GATEWAY_CUSTOM_BASE_URL);
 });
 
 test('startup cleans plugin Custom artifacts when stale prepare-only pending sits under an unsafe URL', async () => {

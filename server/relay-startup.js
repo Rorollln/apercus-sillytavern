@@ -176,12 +176,12 @@ async function runStartupRelayReconcile(options) {
                 && customUrl === ownership.baseUrl);
             const matchesPending = !!(ownership.pending
                 && customUrl === ownership.pending.targetBaseUrl);
-            // 仅 prepare 未持久化（pending 无 new_fingerprint 且 URL 不匹配）且
-            // settings 仍精确处于 chat 网关模式：只清 stale pending，保留 chat
-            // 网关 key 与 URL，避免重启把 chat 接入一并清掉。
+            // 仅 prepare 未持久化（pending 无 new_fingerprint、无 active 归属且
+            // URL 不匹配）且 settings 仍精确处于 chat 网关模式：只清 stale
+            // pending，保留 chat 网关 key 与 URL，避免重启把 chat 接入一并清掉。
             const chatGatewaySafe = settingsReadable && customUrl === GATEWAY_CUSTOM_BASE_URL;
             if (chatGatewaySafe && ownership.pending && !ownership.pending.newFingerprint
-                && !matchesPending && !matchesActive) {
+                && !matchesPending && !matchesActive && !ownership.active) {
                 let cleared;
                 try {
                     cleared = await adapter.clearRelayPendingOwnership(
@@ -208,7 +208,31 @@ async function runStartupRelayReconcile(options) {
                     await cleanupUser(directories, record, settings);
                     return;
                 }
-                await cleanupUser(directories, record, settings);
+                if (cleared && cleared.ok === true && cleared.cleared === false) {
+                    // pending 已不存在：重读确认是否仍有归属需要清理。
+                    const after = await latestRecord(directories, record);
+                    if (stopped()) return;
+                    if (after.fresh === true
+                        && (!after.record || !after.record.relayOwnership)) {
+                        summary.skipped += 1;
+                        return;
+                    }
+                    await cleanupUser(
+                        directories,
+                        after.fresh === true ? after.record : record,
+                        settings,
+                    );
+                    return;
+                }
+                if (cleared && cleared.reason === 'pending_has_credential') {
+                    // 清理期间 pending 已落盘新指纹：可能已有 relay 凭据，
+                    // 按 fail-closed 全量清理插件产物。
+                    await cleanupUser(directories, record, settings);
+                    return;
+                }
+                // 其余清理失败没有证据表明存在 relay 凭据：保留 chat 网关
+                // key、URL 与 pending 归属供下次启动重试，不升级为全量清理。
+                summary.failed += 1;
                 return;
             }
             await cleanupUser(directories, record, settings);

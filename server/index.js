@@ -108,10 +108,11 @@ async function init(router) {
             if (core) await core.handleRelayLoginUnauthorized(params.directories, params.loginCredential);
         },
     });
-    // 启动归属核对/清理/轮换可能包含逐用户模型目录网络查询（最坏每用户数秒）：
-    // 不在 init 里同步等待，避免拖住 ST 启动与路由挂载；插件路由在服务前统一
-    // 等待该 promise，中继运行时在轮换完成前没有任何内存映射，保持 fail-closed。
-    // 先构造 core 并挂路由，再启动中继与后台核对：core 构造失败（如非法
+    // 启动归属清理会逐用户读取绑定/settings 并清理插件产物（不签发凭据、
+    // 不查询模型目录）：不在 init 里同步等待，避免拖住 ST 启动与路由挂载；
+    // 插件路由在服务前统一等待该 promise，中继运行时在清理完成前没有任何
+    // 内存映射，保持 fail-closed。
+    // 先构造 core 并挂路由，再启动中继与后台清理：core 构造失败（如非法
     // APERCUS_ALLOWED_HOSTS）时不会留下监听器或后台清理任务。
     let resolveStartupReady;
     const startupReady = new Promise((resolve) => { resolveStartupReady = resolve; });

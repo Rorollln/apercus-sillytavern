@@ -2456,6 +2456,61 @@ test('POST /release-custom-key rejects a pre-restart attempt from another bindin
     assert.equal(h.calls.release.length, 0);
 });
 
+test('pre-restart release with matching attempt but wrong auth_generation does not tombstone current attempt', async () => {
+    const active = sha256('A'.repeat(43));
+    const h = buildRelayCore({
+        record: baseRecord({
+            attemptId: 'pre_restart_attempt',
+            authGeneration: 'gen-1',
+            relayOwnership: {
+                baseUrl: RESPONSES_BASE,
+                face: 'responses',
+                active,
+                pending: null,
+                history: [],
+            },
+        }),
+        settings: baseSettings({ customUrl: RESPONSES_BASE, customModel: 'model-b' }),
+        mappingFp: active,
+        secretFp: active,
+        faces: ['responses'],
+    });
+    // 请求令牌等于持久化当前接入，但代际不符或缺失：拒绝释放且不写墓碑，
+    // 避免把有效当前接入误标为已释放；随后携带正确代际仍可清理。
+    let res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({
+            attempt_id: 'pre_restart_attempt',
+            auth_generation: 'stale-generation',
+        }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'superseded' });
+    assert.equal(h.calls.release.length, 0);
+    assert.equal((h.state.record.releasedAttempts || []).includes('pre_restart_attempt'), false);
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'pre_restart_attempt' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'superseded' });
+    assert.equal(h.calls.release.length, 0);
+    assert.equal((h.state.record.releasedAttempts || []).includes('pre_restart_attempt'), false);
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({
+            attempt_id: 'pre_restart_attempt',
+            auth_generation: 'gen-1',
+        }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+    assert.equal(h.state.record.relayOwnership, null);
+});
+
 test('POST /release-custom-key rejects a pre-restart attempt superseded by a newer attempt on the same generation', async () => {
     const active = sha256('A'.repeat(43));
     const h = buildRelayCore({
@@ -3748,6 +3803,44 @@ test('failed or no-op pending_only never tombstones the active attempt', async (
     assert.deepEqual(res.json(), { cleared: false, reason: 'not_pending' });
     assert.equal((h.state.record.releasedAttempts || []).includes('attempt_A'), false);
     assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'attempt_A' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+    assert.equal(h.state.record.releasedAttempts.includes('attempt_A'), true);
+});
+
+test('stale-memory pending_only failure leaves durable current attempt intact for full release', async () => {
+    const h = buildRelayCore({
+        record: baseRecord({ attemptId: 'attempt_A' }),
+        settings: baseSettings({ customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: 'model-a' }),
+        faces: ['responses'],
+    });
+    // 让 chat /apply-model 结果不确定保留内存令牌 B，持久化当前接入仍为 A。
+    h.state.writeCustomResult = {
+        ok: false, conflict: false, known: false, customWritten: null, envelopeWritten: null,
+    };
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(res.json().error.code, 'custom_source_write_partial');
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    // pending_only 命中持久化当前接入分支但无 pending：失败返回 not_pending，
+    // 不改写内存令牌、不写墓碑；随后全量释放 A 仍按当前接入清理。
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'attempt_A', pending_only: true }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'not_pending' });
+    assert.equal(h.calls.release.length, 0);
+    assert.equal((h.state.record.releasedAttempts || []).includes('attempt_A'), false);
 
     res = await call(h.core.handlers.releaseCustomKey, postReq(
         '/release-custom-key',
