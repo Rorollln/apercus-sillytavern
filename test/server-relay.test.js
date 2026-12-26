@@ -3852,6 +3852,40 @@ test('stale-memory pending_only failure leaves durable current attempt intact fo
     assert.equal(h.state.record.releasedAttempts.includes('attempt_A'), true);
 });
 
+test('stale-memory pending_only failure keeps memory attempt so full release of it cleans as current', async () => {
+    const h = buildRelayCore({
+        record: baseRecord({ attemptId: 'attempt_A' }),
+        settings: baseSettings({ customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: 'model-a' }),
+        faces: ['responses'],
+    });
+    h.state.writeCustomResult = {
+        ok: false, conflict: false, known: false, customWritten: null, envelopeWritten: null,
+    };
+    let res = await call(h.core.handlers.applyModel, postReq('/apply-model', {
+        model: 'model-a', switchSource: false, attempt_id: 'attempt_B',
+    }));
+    assert.equal(res.statusCode, 502);
+    assert.equal(h.state.record.attemptId, 'attempt_A');
+
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'attempt_A', pending_only: true }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: false, reason: 'not_pending' });
+
+    // 内存令牌仍是 B：全量释放 B 按当前接入清理。修复前 pending_only 失败
+    // 前已把内存令牌改写为 SUPERSEDED，此请求会得到 superseded 且不清理。
+    res = await call(h.core.handlers.releaseCustomKey, postReq(
+        '/release-custom-key',
+        JSON.stringify({ attempt_id: 'attempt_B' }),
+    ));
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.json(), { cleared: true });
+    assert.equal(h.calls.release.length, 1);
+    assert.equal(h.state.record.releasedAttempts.includes('attempt_B'), true);
+});
+
 test('attempt-scoped release fails closed when no envelope can hold the durable tombstone', async () => {
     const h = buildRelayCore({
         record: null,
